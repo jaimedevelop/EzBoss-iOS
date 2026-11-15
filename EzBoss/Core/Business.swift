@@ -21,12 +21,25 @@ struct Document: Decodable, Identifiable, Equatable {
     let id: Int
     let estimateNumber: String?
     let invoiceNumber: String?
+    let issuedInvoiceId: Int?
+    let createdDate: String?
+    let createdAt: String?
     let customerName: String?
     let estimateState: String
     let clientState: String?
     let total: Decimal?
     let subtotal: Decimal?
     let tax: Decimal?
+    struct LinkedProject: Decodable, Equatable {
+        let name: String?
+        let number: String?
+        var label: String {
+            [name, number].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }.joined(separator: " / ")
+        }
+    }
+    let projectId: String?
+    let linkedProject: LinkedProject?
     let projectDescription: String?
     let validUntil: String?
     let lineItems: [DocumentLine]?
@@ -36,7 +49,7 @@ struct Document: Decodable, Identifiable, Equatable {
     let customerViews: [DocumentCustomerView]?
     var number: String { (estimateState == "invoice" ? invoiceNumber : estimateNumber) ?? "Number pending" }
     enum CodingKeys: String, CodingKey {
-        case id, estimateNumber, invoiceNumber, customerName, estimateState, clientState, total, subtotal, tax, projectDescription, validUntil, lineItems, currentRevision, collectionHold, revisionsHistory, customerViews
+        case id, estimateNumber, invoiceNumber, issuedInvoiceId, createdDate, createdAt, customerName, estimateState, clientState, total, subtotal, tax, projectId, linkedProject, projectDescription, validUntil, lineItems, currentRevision, collectionHold, revisionsHistory, customerViews
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -44,10 +57,15 @@ struct Document: Decodable, Identifiable, Equatable {
         guard id > 0 else { throw APIError.invalidResponse }
         estimateNumber = try c.decodeIfPresent(String.self, forKey: .estimateNumber)
         invoiceNumber = try c.decodeIfPresent(String.self, forKey: .invoiceNumber)
+        issuedInvoiceId = try c.decodeIfPresent(Int.self, forKey: .issuedInvoiceId)
+        createdDate = try c.decodeIfPresent(String.self, forKey: .createdDate)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
         customerName = try c.decodeIfPresent(String.self, forKey: .customerName)
         estimateState = try c.decode(String.self, forKey: .estimateState)
         clientState = try c.decodeIfPresent(String.self, forKey: .clientState)
         total = try c.money(.total); subtotal = try c.money(.subtotal); tax = try c.money(.tax)
+        projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        linkedProject = try c.decodeIfPresent(LinkedProject.self, forKey: .linkedProject)
         projectDescription = try c.decodeIfPresent(String.self, forKey: .projectDescription)
         validUntil = try c.decodeIfPresent(String.self, forKey: .validUntil)
         lineItems = try c.decodeIfPresent([DocumentLine].self, forKey: .lineItems)

@@ -142,7 +142,10 @@ final class Session: ObservableObject {
         let generation = resourceGeneration
         do {
             let token: String
-            do { token = try await manager.accessToken() }
+            do {
+                if let nativeCredentials { token = try await nativeCredentials.accessToken(reusingRecentValidation: true) }
+                else { token = try await manager.accessToken() }
+            }
             catch is CancellationError { throw CancellationError() }
             catch NativeAuthFailure.unavailable {
                 guard generation == resourceGeneration else { throw CancellationError() }

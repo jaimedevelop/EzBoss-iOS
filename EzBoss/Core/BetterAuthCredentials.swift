@@ -53,6 +53,7 @@ final class BetterAuthCredentialStore: SessionCredentialStore {
     private let transport: URLSession
     private var cookies: [HTTPCookie] = []
     private var generation = 0
+    private var recentValidation: (token: String, until: TimeInterval)?
     init(origin: URL, bundleID: String, protocolClasses: [AnyClass]? = nil, persistence: NativeCredentialPersistence? = nil) {
         self.origin = origin; self.persistence = persistence ?? KeychainCredentialPersistence(service:bundleID + ".better-auth")
         let config = URLSessionConfiguration.ephemeral
@@ -64,7 +65,7 @@ final class BetterAuthCredentialStore: SessionCredentialStore {
     deinit { transport.invalidateAndCancel() }
     var hasSession: Bool { do { return try persistence.read() != nil } catch { return true } }
     @discardableResult func clear() -> Bool {
-        generation += 1; cookies.removeAll(); return persistence.clear()
+        generation += 1; cookies.removeAll(); recentValidation = nil; return persistence.clear()
     }
     func login() async throws { throw NativeAuthFailure.incomplete }
     func login(createAccount: Bool) async throws { throw NativeAuthFailure.incomplete }
@@ -131,8 +132,19 @@ final class BetterAuthCredentialStore: SessionCredentialStore {
         try await finish(request(backup ? "/two-factor/verify-backup-code" : "/two-factor/verify-totp",body:["code":code,"trustDevice":false],intermediate:true))
     }
     func accessToken() async throws -> String {
+        try await accessToken(reusingRecentValidation: false)
+    }
+    func accessToken(reusingRecentValidation: Bool) async throws -> String {
         guard let value = try persistence.read() else { throw NativeAuthFailure.rejected }
-        try await validate(value.token); return value.token
+        if reusingRecentValidation, let recentValidation, recentValidation.token == value.token,
+           ProcessInfo.processInfo.systemUptime < recentValidation.until { return value.token }
+        recentValidation = nil
+        let epoch = generation
+        try await validate(value.token)
+        try Task.checkCancellation()
+        guard epoch == generation else { throw CancellationError() }
+        recentValidation = (value.token, ProcessInfo.processInfo.systemUptime + 10)
+        return value.token
     }
     @discardableResult func revoke() async -> Bool {
         let token = (try? persistence.read())?.token

@@ -54,10 +54,13 @@ final class BetterAuthTests: XCTestCase {
         let session=Session(configuration:config,manager:store,api:api)
         var needsSetup=true
         var authUnavailable=false
+        var sessionReads=0
         NativeAuthProtocol.handler={request in
             switch request.url!.path {
             case "/api/auth/sign-in/email": return (200,["set-auth-token":"signed.fixture"],#"{"user":{"id":"user"}}"#)
-            case "/api/auth/get-session": return authUnavailable ? (503,[:],"{}") : (200,[:],#"{"session":{"id":"session","userId":"user","expiresAt":"2099-01-01T00:00:00Z"},"user":{"id":"user"}}"#)
+            case "/api/auth/get-session":
+                sessionReads+=1
+                return authUnavailable ? (503,[:],"{}") : (200,[:],#"{"session":{"id":"session","userId":"user","expiresAt":"2099-01-01T00:00:00Z"},"user":{"id":"user"}}"#)
             case "/account/me": return (200,[:],needsSetup ? #"{"pendingIdentity":true}"# : #"{"memberships":[]}"#)
             case "/onboarding/contractor": needsSetup=false;return (201,[:],"{}")
             case "/users/me": return (200,[:],#"{"id":42,"status":"active","displayName":"Fixture"}"#)
@@ -70,7 +73,14 @@ final class BetterAuthTests: XCTestCase {
         XCTAssertEqual(session.state,.authenticated(Identity(id:42,displayName:"Fixture",status:"active",roleName:nil)))
         XCTAssertNotNil(vault.value)
         let authenticated=session.state
+        let readsBeforeBusiness=sessionReads
+        for _ in 0..<75 {
+            let token = try await session.business { _,token in token }
+            XCTAssertEqual(token,"signed.fixture")
+        }
+        XCTAssertEqual(sessionReads,readsBeforeBusiness)
         authUnavailable=true;await session.restore()
+        XCTAssertEqual(sessionReads,readsBeforeBusiness+1)
         XCTAssertEqual(session.state,authenticated);XCTAssertTrue(session.authenticationUnavailable);XCTAssertNotNil(vault.value)
         var ran=false
         do { let _:Bool=try await session.business { _,_ in ran=true;return true };XCTFail("Writes must wait for revalidation") }catch{}

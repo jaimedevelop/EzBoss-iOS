@@ -135,6 +135,7 @@ private struct CompanyHome: View {
     @State private var canWriteProjects = false
     @State private var canDeleteProjects = false
     @State private var canWriteProjectDocuments = false
+    @State private var canDeleteProjectDocuments = false
     @State private var canReadClaims = false
     @State private var accessError: String?
     @State private var accessLoaded = false
@@ -155,6 +156,13 @@ private struct CompanyHome: View {
                         }.padding(24)
                     }
                 }
+                    .navigationDestination(for: LinkedProjectRoute.self) { route in
+                        if canOpen(.projects) {
+                            NativeBusinessRecords(session: session, membership: membership, project: true,
+                                                  canWriteProjects: canWriteProjects, canDeleteProjects: canDeleteProjects,
+                                                  canWriteProjectDocuments: canWriteProjectDocuments, canDeleteProjectDocuments: canDeleteProjectDocuments, initialProjectID: route.id)
+                        }
+                    }
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
                             Button { drawer = true } label: { Image(systemName: "line.3.horizontal").frame(minWidth: 44, minHeight: 44) }
@@ -162,7 +170,9 @@ private struct CompanyHome: View {
                         }
                         ToolbarItem(placement: .principal) { Text(company).font(.headline).lineLimit(1) }
                     }
-            }.accessibilityHidden(drawer)
+            }
+            .environment(\.canViewEstimateProject, canOpen(.projects))
+            .accessibilityHidden(drawer)
             if drawer {
                 GeometryReader { geometry in
                     ZStack(alignment: .leading) {
@@ -219,7 +229,7 @@ private struct CompanyHome: View {
         return allowedPages.contains(item == .workOrders ? "work-orders" : item == .finances ? "finances" : item.rawValue.lowercased())
     }
     private func loadAccess() async {
-        accessLoaded = false; accessError = nil; allowedPages = []; canWriteProjects = false; canDeleteProjects = false; canWriteProjectDocuments = false; canReadClaims = false
+        accessLoaded = false; accessError = nil; allowedPages = []; canWriteProjects = false; canDeleteProjects = false; canWriteProjectDocuments = false; canDeleteProjectDocuments = false; canReadClaims = false
         defer { accessLoaded = true }
         do {
             let result = try await session.business { api, token in try await api.operation("account/me?membershipId=\(membership)", token: token, membership: membership) }
@@ -229,6 +239,8 @@ private struct CompanyHome: View {
             canWriteProjects = capabilities["write:projects"]?["allowed"] as? Bool == true
             canDeleteProjects = capabilities["delete:projects"]?["allowed"] as? Bool == true
             canReadClaims = capabilities["read:estimates"]?["allowed"] as? Bool == true
+            canDeleteProjectDocuments = canReadClaims &&
+                capabilities["delete:estimates"]?["allowed"] as? Bool == true
             canWriteProjectDocuments = canReadClaims &&
                 capabilities["write:estimates"]?["allowed"] as? Bool == true
             for key in ["inventory", "collections", "purchasing"] where capabilities["read:\(key)"]?["allowed"] as? Bool != true { allowedPages.remove(key) }
@@ -289,9 +301,9 @@ private struct CompanyHome: View {
     @ViewBuilder private var destination: some View {
         switch page {
         case .dashboard: dashboard
-        case .estimates: DocumentBrowser(session: session, membership: membership, initialKind: "", canWriteEstimates: canWriteProjectDocuments)
+        case .estimates: DocumentBrowser(session: session, membership: membership, initialKind: "", canWriteEstimates: canWriteProjectDocuments, canOpenProjects: canOpen(.projects))
         case .claims: ClaimsWorkspace(session: session, membership: membership, canWrite: canWriteProjectDocuments)
-        case .projects: NativeBusinessRecords(session: session, membership: membership, project: true, canWriteProjects: canWriteProjects, canDeleteProjects: canDeleteProjects, canWriteProjectDocuments: canWriteProjectDocuments)
+        case .projects: NativeBusinessRecords(session: session, membership: membership, project: true, canWriteProjects: canWriteProjects, canDeleteProjects: canDeleteProjects, canWriteProjectDocuments: canWriteProjectDocuments, canDeleteProjectDocuments: canDeleteProjectDocuments)
         case .finances: NativeBusinessRecords(session: session, membership: membership, project: false, canWriteProjects: false, canDeleteProjects: false, canWriteProjectDocuments: false)
         case .inventory: inventory
         case .collections: OperationalBrowser(session: session, membership: membership, module: .collections)
@@ -332,7 +344,7 @@ private struct CompanyHome: View {
             }
             if canOpen(.estimates) { Section("Business documents") {
                 NavigationLink("Create estimate draft") { DraftEditorView(session: session, membership: membership, id: nil) }
-                NavigationLink("Invoices") { DocumentBrowser(session: session, membership: membership, initialKind: "invoice", canWriteEstimates: canWriteProjectDocuments) }
+                NavigationLink("Invoices") { DocumentBrowser(session: session, membership: membership, initialKind: "invoice", canWriteEstimates: canWriteProjectDocuments, canOpenProjects: canOpen(.projects)) }
             }
             }
             if canOpen(.workOrders) { NativeDashboardPanel(session: session, membership: membership, kind: "schedule") }
@@ -489,16 +501,33 @@ private struct NativeDashboardPanel: View {
     }
 }
 
+private struct CanViewEstimateProjectKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private extension EnvironmentValues {
+    var canViewEstimateProject: Bool {
+        get { self[CanViewEstimateProjectKey.self] }
+        set { self[CanViewEstimateProjectKey.self] = newValue }
+    }
+}
+
+private struct LinkedProjectRoute: Hashable {
+    let id: String
+}
+
 private struct DocumentBrowser: View {
     @ObservedObject var session: Session
     let membership: String
     let initialKind: String
     let canWriteEstimates: Bool
+    let canOpenProjects: Bool
     @State private var search = ""
     @State private var kind: String
-    init(session: Session, membership: String, initialKind: String, canWriteEstimates: Bool) {
+    init(session: Session, membership: String, initialKind: String, canWriteEstimates: Bool, canOpenProjects: Bool) {
         self.session = session; self.membership = membership; self.initialKind = initialKind
         self.canWriteEstimates = canWriteEstimates
+        self.canOpenProjects = canOpenProjects
         _kind = State(initialValue: initialKind)
     }
     var body: some View {
@@ -509,7 +538,7 @@ private struct DocumentBrowser: View {
                 Text("All").tag(""); Text("Estimate").tag("estimate"); Text("Draft").tag("draft")
                 Text("Invoice").tag("invoice"); Text("Change order").tag("change-order")
             }
-            DocumentResults(session: session, membership: membership, search: search, kind: kind.isEmpty ? nil : kind, dashboard: false, canWriteEstimates: canWriteEstimates)
+            DocumentResults(session: session, membership: membership, search: search, kind: kind.isEmpty ? nil : kind, dashboard: false, canWriteEstimates: canWriteEstimates, canOpenProjects: canOpenProjects)
         }
         .searchable(text: $search, prompt: "Customer name")
         .workspaceSurface().navigationTitle("Documents")
@@ -524,6 +553,14 @@ private final class DocumentListModel: ObservableObject {
     @Published var more = false
     private var offset = 0
     private var generation = UUID()
+    private var deletedIDs: Set<Int> = []
+
+    func removeDeleted(_ id: Int) {
+        deletedIDs.insert(id)
+        if rows.contains(where: { $0.id == id }) { offset -= 1 }
+        rows.removeAll { $0.id == id }
+    }
+
     func load(_ session: Session, membership: String, search: String, kind: String?, reset: Bool, dashboard: Bool = false, projectID: String? = nil) async {
         if !reset && loading { return }
         let request = UUID(); generation = request
@@ -537,8 +574,9 @@ private final class DocumentListModel: ObservableObject {
                 try await api.documents(accessToken: token, membership: membership, search: search, kind: kind, offset: next, dashboard: dashboard, projectID: projectID)
             }
             guard generation == request else { return }
-            offset = next + page.count
-            for row in page where !rows.contains(where: { $0.id == row.id }) { rows.append(row) }
+            let active = page.filter { !deletedIDs.contains($0.id) }
+            offset = next + active.count
+            for row in active where !rows.contains(where: { $0.id == row.id }) { rows.append(row) }
             more = !dashboard && page.count == 25
         } catch is CancellationError { }
         catch {
@@ -550,6 +588,40 @@ private final class DocumentListModel: ObservableObject {
     }
 }
 
+private struct EstimateProjectShortcut: View {
+    let id: String
+    let projectLabel: String
+    @State private var hovering = false
+
+    var body: some View {
+        NavigationLink(value: LinkedProjectRoute(id: id)) {
+            Image(systemName: "folder")
+                .foregroundStyle(Color.white)
+                .frame(width: 44, height: 44)
+                .background(WorkspaceDesign.orange, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(projectLabel.isEmpty ? "Open linked project" : "Open project \(projectLabel)")
+        .onHover { hovering = $0 }
+        .overlay(alignment: .topLeading) {
+            if hovering {
+                Text(projectLabel.isEmpty ? "Project" : "Project \(projectLabel)")
+                    .font(.caption)
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .frame(maxWidth: 240, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 4))
+                    .alignmentGuide(.top) { dimensions in dimensions[.bottom] + 4 }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .zIndex(hovering ? 1 : 0)
+    }
+}
+
 private struct DocumentResults: View {
     @ObservedObject var session: Session
     let membership: String
@@ -558,39 +630,444 @@ private struct DocumentResults: View {
     let dashboard: Bool
     let canWriteEstimates: Bool
     var projectID: String? = nil
+    var canOpenProjects = false
+    var canDelete = false
+    var deleteSuccess: Binding<String?> = .constant(nil)
     @StateObject private var model = DocumentListModel()
+    @State private var pendingDelete: Document?
+    @State private var deleting = false
+    @State private var deleteError: String?
     private var query: String { membership + "|" + search + "|" + (kind ?? "") + "|" + (projectID ?? "") }
     var body: some View {
         Group {
             ForEach(dashboard ? Array(model.rows.prefix(5)) : model.rows) { document in
-                NavigationLink {
-                    DocumentDetail(session: session, membership: membership, id: document.id, canWriteEstimates: canWriteEstimates)
-                } label: {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(document.number).font(.headline)
-                            Spacer()
-                            Text(amount(document.total)).font(.headline).monospacedDigit()
-                        }
-                        Text(document.customerName ?? "Customer").font(.body)
-                        Text("\(document.estimateState.capitalized) · \(document.clientState ?? "Not sent")")
-                            .font(.subheadline).foregroundStyle(WorkspaceDesign.primary)
-                            .padding(.horizontal, 10).padding(.vertical, 4)
-                            .background(WorkspaceDesign.orange.opacity(0.1)).clipShape(Capsule())
+                if canOpenProjects, let id = document.projectId, !id.isEmpty {
+                    HStack(spacing: 12) {
+                        EstimateProjectShortcut(id: id, projectLabel: document.linkedProject?.label ?? "")
+                        documentLink(document).buttonStyle(.plain)
                     }
+                } else if canDelete && document.invoiceNumber == nil && document.issuedInvoiceId == nil {
+                    HStack {
+                        documentLink(document)
+                        Button(role: .destructive) { pendingDelete = document } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Delete estimate")
+                        .disabled(deleting || model.loading)
+                    }
+                } else {
+                    documentLink(document)
                 }
             }
+            if let deleteError { Text(deleteError).foregroundStyle(.red) }
             if model.loading { ProgressView("Loading documents…") }
             if let error = model.error {
                 Text(error).foregroundStyle(.secondary)
                 Button("Retry documents") { Task { await load(reset: model.rows.isEmpty) } }
             } else if model.rows.isEmpty && !model.loading { Text("No matching documents.").foregroundStyle(.secondary) }
-            if model.more && !dashboard { Button("Load more") { Task { await load(reset: false) } }.disabled(model.loading) }
-            Button("Refresh documents") { Task { await load(reset: true) } }.disabled(model.loading)
+            if model.more && !dashboard { Button("Load more") { Task { await load(reset: false) } }.disabled(model.loading || deleting) }
+            Button("Refresh documents") { Task { await load(reset: true) } }.disabled(model.loading || deleting)
         }
         .task(id: query) { await load(reset: true) }
+        .alert("Delete \(pendingDelete?.number ?? "estimate")?", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        ), presenting: pendingDelete) { document in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) {
+                deleting = true
+                Task { await delete(document) }
+            }
+        } message: { document in
+            let date = document.createdDate.map { String($0.prefix(10)) }
+                ?? document.createdAt.map(claimLoggedDate) ?? "N/A"
+            Text("Client: \(document.customerName ?? "N/A")\nDate created: \(date)\nPrice: \(amount(document.total))\n\nThis document will remain in Recently Deleted for 30 days before being permanently deleted.")
+        }
+    }
+    private func delete(_ document: Document) async {
+        defer { deleting = false }
+        deleteError = nil
+        deleteSuccess.wrappedValue = nil
+        do {
+            try await session.business { api, token in
+                let current = try await api.document(accessToken: token, membership: membership, id: document.id)
+                guard current.invoiceNumber == nil, current.issuedInvoiceId == nil else { throw APIError.conflict }
+                _ = try await api.operation("estimates/\(document.id)", token: token, membership: membership, method: "DELETE")
+            }
+            model.removeDeleted(document.id)
+            deleteSuccess.wrappedValue = "\(document.estimateState.replacingOccurrences(of: "-", with: " ").capitalized) \(document.number) deleted successfully!"
+        } catch {
+            deleteError = (error as? APIError)?.message ?? "Could not delete this estimate. Please try again."
+        }
+    }
+    private func documentLink(_ document: Document) -> some View {
+        NavigationLink {
+            DocumentDetail(session: session, membership: membership, id: document.id, canWriteEstimates: canWriteEstimates)
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(document.number).font(.headline)
+                    Spacer()
+                    Text(amount(document.total)).font(.headline).monospacedDigit()
+                }
+                Text(document.customerName ?? "Customer").font(.body)
+                Text("\(document.estimateState.capitalized) · \(document.clientState ?? "Not sent")")
+                    .font(.subheadline).foregroundStyle(WorkspaceDesign.primary)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(WorkspaceDesign.orange.opacity(0.1)).clipShape(Capsule())
+            }
+            .contentShape(Rectangle())
+        }
     }
     private func load(reset: Bool) async { await model.load(session, membership: membership, search: search, kind: kind, reset: reset, dashboard: dashboard, projectID: projectID) }
+}
+
+private struct ProjectWorkOrdersSection: View {
+    let session: Session
+    let membership: String
+    let projectID: String
+    @State private var rows: [OperationRow]?
+    @State private var loadError: String?
+
+    var body: some View {
+        Section("Work Orders") {
+            if let loadError {
+                Text(loadError).foregroundStyle(.red)
+                Button("Retry") { Task { await load() } }
+            } else if let rows {
+                if rows.isEmpty { Text("No linked work orders.").foregroundStyle(.secondary) }
+                ForEach(rows) { row in
+                    NavigationLink {
+                        OperationalDetail(session: session, membership: membership, module: .workOrders, id: row.id)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(row.text("woNumber"))
+                            Text([row.text("customerName"), row.text("status")].filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } else {
+                ProgressView("Loading work orders…")
+            }
+        }
+        .task(id: projectID) { await load() }
+    }
+
+    private func load() async {
+        loadError = nil
+        var url = URLComponents()
+        url.path = "work-orders"
+        url.queryItems = [URLQueryItem(name: "projectId", value: projectID)]
+        guard let path = url.string else { return }
+        do {
+            let orders = try await session.business { api, token in
+                try APIClient.operationRows(await api.operation(path, token: token, membership: membership))
+            }
+            if !Task.isCancelled { rows = orders }
+        } catch {
+            if !Task.isCancelled { loadError = (error as? APIError)?.message ?? "Could not load work orders." }
+        }
+    }
+}
+
+private struct ProjectInspections: View {
+    let session: Session
+    let membership: String
+    let projectID: String
+    let canAdd: Bool
+    @State private var rows: [OperationRow]?
+    @State private var loadError: String?
+    @State private var saveError: String?
+    @State private var editing = false
+    @State private var saving = false
+    @State private var requestID = UUID()
+    @State private var location = ""
+    @State private var date = Date.now
+    @State private var requiredItems = ""
+    @State private var editingInspectionID: String?
+
+    private var path: String { "projects/\(projectID)/inspections" }
+    private var trimmedLocation: String { location.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        List {
+            if canAdd, rows != nil, !editing {
+                Button {
+                    requestID = UUID()
+                    location = ""
+                    date = .now
+                    requiredItems = ""
+                    editingInspectionID = nil
+                    saveError = nil
+                    editing = true
+                } label: {
+                    Label("Add Upcoming Inspection", systemImage: "plus")
+                }
+            }
+            if canAdd && editing && editingInspectionID == nil {
+                Section {
+                    TextField("Location", text: $location)
+                    DatePicker("Date", selection: $date, displayedComponents: .date)
+                    requiredItemsEditor
+                }
+                .disabled(saving)
+            }
+            if let rows {
+                if rows.isEmpty { Text("No inspections scheduled.").foregroundStyle(.secondary) }
+                ForEach(rows) { row in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(row.text("location"))
+                        Text(row.text("scheduledDate")).font(.subheadline).foregroundStyle(.secondary)
+                        let items = row.text("requiredItems")
+                        if canAdd && editing && editingInspectionID == row.id {
+                            requiredItemsEditor
+                                .disabled(saving)
+                        } else {
+                            if !items.isEmpty {
+                                Text("Required Items").font(.subheadline.bold())
+                                Text(items)
+                            }
+                            if canAdd && !editing {
+                                Button(items.isEmpty ? "Add Required Items" : "Edit Required Items") {
+                                    editingInspectionID = row.id
+                                    requiredItems = items
+                                    saveError = nil
+                                    editing = true
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                    NavigationLink("Update Notes") {
+                        ProjectUpdateNotes(session: session, membership: membership,
+                                           path: "\(path)/\(row.id)/notes", title: "Update Notes", canAdd: canAdd)
+                    }
+                }
+            } else if let loadError {
+                Text(loadError).foregroundStyle(.red)
+                Button("Retry") { Task { await load() } }
+            } else {
+                ProgressView("Loading inspections…")
+            }
+            ProjectWorkOrdersSection(session: session, membership: membership, projectID: projectID)
+        }
+        .workspaceSurface()
+        .navigationTitle("Inspections")
+        .task { await load() }
+    }
+
+    private var validDraft: Bool {
+        requiredItems.utf16.count <= 4000 &&
+            (editingInspectionID != nil || (!trimmedLocation.isEmpty && trimmedLocation.utf16.count <= 250))
+    }
+
+    private var requiredItemsEditor: some View {
+        Group {
+            TextField("Required Items", text: $requiredItems, axis: .vertical)
+                .lineLimit(3...8)
+            if let saveError { Text(saveError).foregroundStyle(.red) }
+            Button(saving ? "Saving…" : editingInspectionID == nil ? "Save Inspection" : "Save Required Items") {
+                Task { await save() }
+            }
+            .buttonStyle(.borderless)
+            .disabled(!validDraft)
+            Button("Cancel", role: .cancel) { editing = false }
+                .buttonStyle(.borderless)
+        }
+    }
+
+    private func load() async {
+        loadError = nil
+        do {
+            let result = try await session.business { api, token in
+                try await api.operation(path, token: token, membership: membership)
+            }
+            rows = try APIClient.operationRows(result)
+        } catch is CancellationError {
+            return
+        } catch {
+            loadError = (error as? APIError)?.message ?? "Could not load inspections."
+        }
+    }
+
+    private func save() async {
+        guard canAdd, editing, !saving, validDraft else { return }
+        saving = true
+        saveError = nil
+        defer { saving = false }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let editingID = editingInspectionID
+        let endpoint = editingID.map { "\(path)/\($0)" } ?? path
+        let body = editingID == nil
+            ? ["id": requestID.uuidString, "location": trimmedLocation, "scheduledDate": formatter.string(from: date),
+               "requiredItems": requiredItems]
+            : ["requiredItems": requiredItems]
+        do {
+            let result = try await session.business { api, token in
+                try await api.operation(endpoint, token: token, membership: membership, method: editingID == nil ? "POST" : "PATCH", body: body)
+            }
+            guard let value = result as? [String: Any] else { throw APIError.invalidResponse }
+            let inspection = OperationRow(value: value)
+            rows = ((rows ?? []).filter { $0.id != inspection.id } + [inspection]).sorted {
+                ($0.text("scheduledDate"), $0.id) < ($1.text("scheduledDate"), $1.id)
+            }
+            editing = false
+        } catch is CancellationError {
+            return
+        } catch {
+            saveError = (error as? APIError)?.message ?? "Could not save the inspection."
+        }
+    }
+}
+
+private struct ProjectUpdateNotes: View {
+    let session: Session
+    let membership: String
+    let path: String
+    let title: String
+    let canAdd: Bool
+    var punchList = false
+    var projectID: String? = nil
+    @State private var addingItem = false
+    @State private var statusError: String?
+    @State private var rows: [OperationRow]?
+    @State private var requestID: UUID?
+    @State private var note = ""
+    @State private var saving = false
+    @State private var loadError: String?
+    @State private var saveError: String?
+
+    private var validNote: Bool {
+        !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && note.utf16.count <= 4000
+    }
+
+    var body: some View {
+        List {
+            if let rows {
+                if punchList {
+                    let items = rows.compactMap { $0.value["completed"] as? Bool }
+                    Text(items.isEmpty ? "No prep items yet." : "\(items.filter { !$0 }.count) of \(items.count) items open")
+                        .foregroundStyle(.secondary)
+                    if let statusError { Text(statusError).foregroundStyle(.red) }
+                }
+                if canAdd {
+                    Section {
+                        if requestID != nil {
+                            TextField(addingItem ? "What needs to be done before inspection?" : "Update note", text: $note, axis: .vertical)
+                                .lineLimit(3...8)
+                            if let saveError { Text(saveError).foregroundStyle(.red) }
+                            Button(saving ? "Saving…" : (addingItem ? "Save Item" : "Save Note")) { Task { await save() } }
+                                .disabled(!validNote)
+                            Button("Cancel", role: .cancel) { requestID = nil }
+                        } else {
+                            if punchList {
+                                Button("Add Prep Item") { startDraft(addingItem: true) }
+                            }
+                            Button("Add Update Note") { startDraft(addingItem: false) }
+                        }
+                    }
+                    .disabled(saving)
+                }
+                if !punchList && rows.isEmpty { Text("No update notes yet.").foregroundStyle(.secondary) }
+                ForEach(rows) { row in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(row.text("text"))
+                        if punchList, let completed = row.value["completed"] as? Bool {
+                            Text(completed ? "Ready" : "Open").font(.subheadline).foregroundStyle(.secondary)
+                            if canAdd {
+                                Button(completed ? "Reopen" : "Mark Ready") {
+                                    Task { await setCompleted(row, completed: !completed) }
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(saving)
+                            }
+                        } else if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(row.text("createdAt")) {
+                            Text((punchList ? "Update note · " : "") + date.formatted(date: .abbreviated, time: .omitted))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } else if let loadError {
+                Text(loadError).foregroundStyle(.red)
+                Button("Retry") { Task { await load() } }
+            } else {
+                ProgressView(punchList ? "Loading punch-list…" : "Loading update notes…")
+            }
+            if let projectID {
+                ProjectWorkOrdersSection(session: session, membership: membership, projectID: projectID)
+            }
+        }
+        .workspaceSurface()
+        .navigationTitle(title)
+        .task { await load() }
+    }
+
+    private func load() async {
+        loadError = nil
+        do {
+            let result = try await session.business { api, token in
+                try await api.operation(path, token: token, membership: membership)
+            }
+            rows = try APIClient.operationRows(result)
+        } catch is CancellationError {
+            return
+        } catch {
+            loadError = (error as? APIError)?.message ?? (punchList ? "Could not load the punch-list." : "Could not load update notes.")
+        }
+    }
+
+    private func startDraft(addingItem: Bool) {
+        self.addingItem = addingItem
+        requestID = UUID()
+        note = ""
+        saveError = nil
+    }
+
+    private func setCompleted(_ item: OperationRow, completed: Bool) async {
+        guard canAdd, punchList, !saving else { return }
+        saving = true
+        statusError = nil
+        defer { saving = false }
+        let itemPath = "\(path)/\(item.id)"
+        do {
+            let result = try await session.business { api, token in
+                try await api.operation(itemPath, token: token, membership: membership, method: "PATCH", body: ["completed": completed])
+            }
+            guard let value = result as? [String: Any] else { throw APIError.invalidResponse }
+            rows = rows?.map { $0.id == item.id ? OperationRow(value: value) : $0 }
+        } catch is CancellationError {
+            return
+        } catch {
+            statusError = (error as? APIError)?.message ?? "Could not update the item."
+        }
+    }
+
+    private func save() async {
+        guard canAdd, let requestID, validNote, !saving else { return }
+        saving = true
+        saveError = nil
+        defer { saving = false }
+        var draft = ["id": requestID.uuidString, "text": note]
+        if addingItem { draft["kind"] = "item" }
+        let body = draft
+        do {
+            let result = try await session.business { api, token in
+                try await api.operation(path, token: token, membership: membership, method: "POST", body: body)
+            }
+            guard let value = result as? [String: Any] else { throw APIError.invalidResponse }
+            let saved = OperationRow(value: value)
+            rows = [saved] + (rows ?? []).filter { $0.id != saved.id }
+            self.requestID = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            saveError = (error as? APIError)?.message ?? (addingItem ? "Could not save the punch-list item." : "Could not save the update note.")
+        }
+    }
 }
 
 private struct ProjectDocuments: View {
@@ -599,17 +1076,20 @@ private struct ProjectDocuments: View {
     let project: OperationRow
     let canCreate: Bool
     let canWriteEstimates: Bool
+    let canDelete: Bool
+    @State private var deleteSuccess: String?
     @State private var documentRevision = 0
+    @State private var openingDraft = false
+    @State private var savedDraftID: Int?
     @State private var kind = ""
     @State private var search = ""
 
     var body: some View {
         List {
             if canCreate {
-                NavigationLink("Create estimate draft") {
-                    DraftEditorView(session: session, membership: membership, id: nil, project: project) {
-                        documentRevision += 1
-                    }
+                Button("Create estimate draft") {
+                    savedDraftID = nil
+                    openingDraft = true
                 }
             }
             Picker("Document type", selection: $kind) {
@@ -617,10 +1097,33 @@ private struct ProjectDocuments: View {
                 Text("Invoice").tag("invoice"); Text("Change order").tag("change-order")
             }
             DocumentResults(session: session, membership: membership, search: search,
-                            kind: kind.isEmpty ? nil : kind, dashboard: false, canWriteEstimates: canWriteEstimates, projectID: project.id)
+                            kind: kind.isEmpty ? nil : kind, dashboard: false, canWriteEstimates: canWriteEstimates, projectID: project.id, canDelete: canDelete, deleteSuccess: $deleteSuccess)
                 .id(documentRevision)
         }
+        .navigationDestination(isPresented: $openingDraft) {
+            if let savedDraftID {
+                DocumentDetail(session: session, membership: membership, id: savedDraftID, canWriteEstimates: canWriteEstimates)
+            } else {
+                DraftEditorView(session: session, membership: membership, id: nil, project: project) { id in
+                    documentRevision += 1
+                    savedDraftID = id
+                }
+            }
+        }
         .searchable(text: $search, prompt: "Customer name")
+        .safeAreaInset(edge: .top) {
+            if let deleteSuccess {
+                HStack {
+                    Label(deleteSuccess, systemImage: "checkmark.circle")
+                    Spacer()
+                    Button { self.deleteSuccess = nil } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("Dismiss success message")
+                }
+                .padding()
+                .foregroundStyle(Color.green)
+                .background(.regularMaterial)
+            }
+        }
         .workspaceSurface().navigationTitle("Project documents")
     }
 }
@@ -871,6 +1374,7 @@ private struct DocumentClaims: View {
 }
 
 private struct DocumentDetail: View {
+    @Environment(\.canViewEstimateProject) private var canViewProject
     @ObservedObject var session: Session
     let membership: String
     let id: Int
@@ -918,6 +1422,18 @@ private struct DocumentDetail: View {
             if let document {
                 WorkspaceHeader(title: document.number, subtitle: "\(document.estimateState.capitalized) · \(amount(document.total))")
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+                if canViewProject, let projectID = document.projectId, !projectID.isEmpty {
+                    NavigationLink(value: LinkedProjectRoute(id: projectID)) {
+                        Text("View project")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(WorkspaceDesign.orange, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(Color.clear)
+                }
                 if selectedTab == "Estimate" {
                 Section(document.number) {
                     if !loading {
@@ -1070,7 +1586,7 @@ private struct DraftEditorView: View {
     let membership: String
     let id: Int?
     var project: OperationRow? = nil
-    var onSaved: (() -> Void)? = nil
+    var onSaved: ((Int) -> Void)? = nil
     @State private var draft = DraftEditor()
     @State private var busy = false
     @State private var ready = false
@@ -1235,7 +1751,7 @@ private struct DraftEditorView: View {
             draft = try await session.business { api, token in try await api.saveDraft(accessToken: token, membership: membership, draft: value) }
             contactNotice = draft.companyContactNotice
             saved = true
-            onSaved?()
+            if let id = draft.id { onSaved?(id) }
         } catch { self.error = (error as? APIError)?.message ?? "Save was not confirmed. Your edits are preserved. Reopen the document before retrying an uncertain create." }
     }
 }
@@ -2068,6 +2584,9 @@ private struct NativeBusinessRecords: View {
     let canWriteProjects: Bool
     let canDeleteProjects: Bool
     let canWriteProjectDocuments: Bool
+    var canDeleteProjectDocuments = false
+    var initialProjectID: String? = nil
+    @Environment(\.dismiss) private var dismiss
     @State private var creationRequestID = UUID()
     @State private var showArchived = false
     @State private var appliedArchive = false
@@ -2093,42 +2612,132 @@ private struct NativeBusinessRecords: View {
     private var addressKeys: [String] { ["address","address2","city","state","zipCode"] }
     private var financeKeys: [String] { ["date","estimate","poNumber","invoice","invoiceValue","payment","paymentMethod","paymentDate","serviceAddress","jobCompletionDate","completedFor","agent"] }
     private var fields: [String] { project ? projectKeys + addressKeys + ["completionPercentage", "tags"] : financeKeys }
+
+    private func editorField(_ key: String) -> some View {
+        let label = key == "tags" ? "Tags (one per line)" : key.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression).capitalized
+        return TextField(label, text: Binding(get: { values[key, default: ""] }, set: { values[key] = $0 }),
+                         axis: key == "tags" ? .vertical : .horizontal).disabled(busy)
+    }
+
     var body: some View {
         Form {
-            WorkspaceHeader(title: project ? "Projects" : "Finances", subtitle: project ? "Projects, clients and progress" : "Records and linked payment summaries")
-                .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+            if project, let row = selected {
+                Text(row.id.isEmpty ? "Create New Project" : "Edit Project")
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+            } else {
+                WorkspaceHeader(title: project ? "Projects" : "Finances", subtitle: project ? "Projects, clients and progress" : "Records and linked payment summaries")
+                    .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+            }
             if busy { ProgressView() }
             if let error { Text(error).foregroundStyle(.red) }
             if let message { Text(message) }
-            if let row=selected {
+            if let row = selected {
                 if project {
-                    Picker("Client", selection: Binding(get: { clientID }, set: { selectClient($0, forNewProject: row.id.isEmpty) })) {
-                        Text("Select client").tag("")
-                        ForEach(clients) { Text($0.title).tag($0.id) }
-                    }.disabled(busy)
-                    Picker("Status",selection:$status) { ForEach(statuses,id: \.self){Text($0).tag($0)} }.disabled(busy)
+                    Section("General") {
+                        editorField("name")
+                        editorField("projectType")
+                        Picker("Client", selection: Binding(get: { clientID }, set: { selectClient($0, forNewProject: row.id.isEmpty) })) {
+                            Text("Select client").tag("")
+                            ForEach(clients) { Text($0.title).tag($0.id) }
+                        }.disabled(busy)
+                        Picker("Status", selection: $status) {
+                            ForEach(statuses, id: \.self) { Text($0).tag($0) }
+                        }.disabled(busy)
+                        editorField("description")
+                    }
+                    Section("Service address") {
+                        ForEach(addressKeys, id: \.self) { editorField($0) }
+                    }
+                    Section("Schedule") {
+                        ForEach(["startDate", "estimatedEndDate", "actualEndDate"], id: \.self) { editorField($0) }
+                    }
+                    Section("Progress and notes") {
+                        ForEach(["completionPercentage", "notes", "tags"], id: \.self) { editorField($0) }
+                    }
+                    Section {
+                        Button(row.id.isEmpty ? "Create Project" : "Save Changes") { Task { await save(row) } }
+                            .buttonStyle(.borderedProminent).tint(WorkspaceDesign.primary).disabled(busy)
+                        Button("Cancel") { Task { await load() } }.disabled(busy)
+                    }
                 } else {
                     if let summary=row.value["paymentSummary"] as? [String:Any] { Text("Ledger: \(summary["paid"] ?? "") / \(summary["total"] ?? "") · \(summary["status"] ?? "")") }
                     Text("Manual record fields do not alter the invoice payment ledger. Record payments or refunds on the document.")
+                    ForEach(financeKeys, id: \.self) { editorField($0) }
+                    Button("Save") { Task { await save(row) } }.disabled(busy)
+                    Button("Discard / reload") { Task { await load() } }.disabled(busy)
                 }
-                ForEach(fields, id: \.self) { key in
-                    let label = key == "tags" ? "Tags (one per line)" : key.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression).capitalized
-                    TextField(label, text: Binding(get: { values[key, default: ""] }, set: { values[key] = $0 }),
-                              axis: key == "tags" ? .vertical : .horizontal).disabled(busy)
-                }
-                Button("Save") { Task { await save(row) } }.disabled(busy)
-                Button("Discard / reload") { Task { await load() } }.disabled(busy)
             } else if let id = detailID {
-                Button("Back to projects") { detailID = nil; detail = nil; Task { await load() } }.disabled(busy)
+                if initialProjectID == nil {
+                    Button("Back to projects") { detailID = nil; detail = nil; Task { await load() } }.disabled(busy)
+                }
                 if let detail {
-                    Section("Overview") {
-                        Text(detail.title).font(.headline)
-                        Text("\(detail.text("projectNumber")) · \(detail.text("status"))")
-                        LabeledContent("Client", value: detail.text("clientName"))
+                    let archived = !detail.text("archivedAt").isEmpty
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label(detail.title, systemImage: "list.clipboard")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(WorkspaceDesign.primary)
+                                .accessibilityAddTraits(.isHeader)
+                            Text([detail.text("projectNumber"), detail.text("clientName")].filter { !$0.isEmpty }.joined(separator: " · "))
+                                .foregroundStyle(.secondary)
+                        }
+                        if canWriteProjects && !archived {
+                            Button("Edit") { Task { await openEditor(detail) } }.disabled(busy)
+                        }
+                        if canWriteProjects {
+                            Button(archived ? "Restore" : "Archive") {
+                                Task { await changeLifecycle(detail, archived: !archived) }
+                            }.disabled(busy)
+                        }
+                        if canDeleteProjects {
+                            Button("Delete", role: .destructive) { confirmDelete = true }.disabled(busy)
+                        }
+                    }
+                    Section {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 16) {
+                                VStack(spacing: 6) {
+                                    Text("Overview").fontWeight(.semibold)
+                                    Rectangle().frame(height: 2)
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(WorkspaceDesign.primary)
+                                .accessibilityAddTraits(.isSelected)
+                                NavigationLink("Documents") {
+                                    ProjectDocuments(session: session, membership: membership, project: detail, canCreate: canWriteProjectDocuments && !archived,
+                                                     canWriteEstimates: canWriteProjectDocuments, canDelete: canDeleteProjectDocuments)
+                                }
+                                NavigationLink("Work orders") {
+                                    OperationalBrowser(session: session, membership: membership, module: .workOrders, projectID: id)
+                                }
+                                NavigationLink("Purchase orders") {
+                                    OperationalBrowser(session: session, membership: membership, module: .purchasing, projectID: id)
+                                }
+                                NavigationLink("Punch-list") {
+                                    ProjectUpdateNotes(session: session, membership: membership,
+                                                       path: "projects/\(id)/punch-list/notes", title: "Punch-list",
+                                                       canAdd: canWriteProjects && !archived, punchList: true, projectID: id)
+                                }
+                                NavigationLink("Inspections") {
+                                    ProjectInspections(session: session, membership: membership, projectID: id, canAdd: canWriteProjects && !archived)
+                                }
+                            }
+                            .font(.subheadline)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Section {
+                        if !detail.text("projectType").isEmpty {
+                            LabeledContent("Type", value: detail.text("projectType"))
+                        }
+                        LabeledContent("Status", value: detail.text("status").replacingOccurrences(of: "-", with: " ").capitalized)
+                        if archived { Text("Archived").foregroundStyle(.secondary) }
+                    }
+                    Section("Project Details") {
                         LabeledContent("Start", value: detail.text("startDate"))
                         LabeledContent("Estimated end", value: detail.text("estimatedEndDate"))
                         if !detail.text("actualEndDate").isEmpty { LabeledContent("Actual end", value: detail.text("actualEndDate")) }
-                        if !detail.text("projectType").isEmpty { LabeledContent("Project type", value: detail.text("projectType")) }
                         if let tags = detail.value["tags"] as? [String], !tags.isEmpty {
                             LabeledContent("Tags", value: tags.joined(separator: ", "))
                         }
@@ -2144,31 +2753,6 @@ private struct NativeBusinessRecords: View {
                         }
                         if !detail.text("description").isEmpty { Text(detail.text("description")) }
                         if !detail.text("notes").isEmpty { Text(detail.text("notes")) }
-                    }
-                    let archived = !detail.text("archivedAt").isEmpty
-                    Section("Linked records") {
-                        NavigationLink("Documents") {
-                            ProjectDocuments(session: session, membership: membership, project: detail, canCreate: canWriteProjectDocuments && !archived,
-                                             canWriteEstimates: canWriteProjectDocuments)
-                        }
-                        NavigationLink("Work orders") {
-                            OperationalBrowser(session: session, membership: membership, module: .workOrders, projectID: id)
-                        }
-                        NavigationLink("Purchase orders") {
-                            OperationalBrowser(session: session, membership: membership, module: .purchasing, projectID: id)
-                        }
-                    }
-                    if archived { Text("Archived") }
-                    if canWriteProjects && !archived {
-                        Button("Edit project") { Task { await openEditor(detail) } }.disabled(busy)
-                    }
-                    if canWriteProjects {
-                        Button(archived ? "Restore project" : "Archive project") {
-                            Task { await changeLifecycle(detail, archived: !archived) }
-                        }.disabled(busy)
-                    }
-                    if canDeleteProjects {
-                        Button("Delete project", role: .destructive) { confirmDelete = true }.disabled(busy)
                     }
                     if error != nil { Button("Reload project") { Task { await openDetail(id) } }.disabled(busy) }
                 } else if !busy {
@@ -2217,7 +2801,13 @@ private struct NativeBusinessRecords: View {
                 ForEach(rows) { row in Button((row.value["data"] as? [String: Any])?["invoice"] as? String ?? row.id) { edit(row) } }
                 if rows.isEmpty && !busy && error == nil { Text("No records in this company.") }
             }
-        }.workspaceSurface().navigationTitle(project ? "Projects" : "Finance").task { await load() }
+        }.workspaceSurface().navigationTitle(project ? "Projects" : "Finance").task {
+            if let initialProjectID {
+                await openDetail(initialProjectID)
+            } else {
+                await load()
+            }
+        }
             .confirmationDialog("Permanently delete this project?", isPresented: $confirmDelete, titleVisibility: .visible) {
                 Button("Delete project", role: .destructive) {
                     if let detail { Task { await changeLifecycle(detail, archived: nil) } }
@@ -2324,7 +2914,10 @@ private struct NativeBusinessRecords: View {
                 try await api.operation(target, token: token, membership: membership, method: archived == nil ? "DELETE" : "POST", body: body)
             }
             if let archived { message = archived ? "Project archived." : "Project restored." }
-            else { detailID = nil; detail = nil; message = "Project deleted." }
+            else {
+                if initialProjectID != nil { dismiss(); return }
+                detailID = nil; detail = nil; message = "Project deleted."
+            }
             await load()
         } catch is CancellationError {
             return
