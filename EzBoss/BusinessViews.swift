@@ -2356,9 +2356,14 @@ private struct NativeAICollectionView: View {
     @State private var provider = "openai"
     @State private var model = ""
     @State private var key = ""
-    @State private var customEndpoint = ""
-    @State private var customID = UUID().uuidString.lowercased()
+    @State private var customID = ""
+    @State private var newProviderName = ""
+    @State private var newProviderEndpoint = ""
+    @State private var showAddProvider = false
+    @State private var showAddModel = false
+    @State private var newModelName = ""
     @State private var prompt = ""
+    @State private var recommendedModels: [String: [[String: String]]] = [:]
     @State private var settings: [String:Any] = ["provider":"openai","modelId":"","customProviders":[],"customModels":[]]
     @State private var version = 0
     @State private var ready = false
@@ -2367,17 +2372,70 @@ private struct NativeAICollectionView: View {
     @State private var requestID = UUID().uuidString.lowercased()
     @State private var busy = false
     @State private var message: String?
+    private let builtInProviders = ["openai", "anthropic", "google", "deepseek"]
+    private var customProviders: [[String:Any]] { settings["customProviders"] as? [[String:Any]] ?? [] }
+    private var customModels: [[String:Any]] { settings["customModels"] as? [[String:Any]] ?? [] }
+    private var providerID: String { provider == "custom" ? "custom:" + customID : provider }
+    private var customEndpoint: String {
+        customProviders.first { $0["id"] as? String == customID }?["baseUrl"] as? String ?? ""
+    }
+    private var savedModels: [[String:Any]] {
+        customModels.filter { row in
+            row["provider"] as? String == provider && (provider != "custom" || row["customProviderId"] as? String == customID)
+        }
+    }
+
+    private var modelOptions: [[String:Any]] {
+        let savedIDs = Set(savedModels.map(rawModel))
+        return (recommendedModels[provider] ?? []).filter { !savedIDs.contains($0["modelId"] ?? "") } + savedModels
+    }
     var body: some View {
         Form {
             if let message { Text(message) }
             Text("Uses your provider account and may incur provider charges. The key is kept only on this screen and sent over HTTPS for this request. Review every suggestion before saving.").font(.caption)
-            Picker("Provider",selection:$provider) { ForEach(["openai","anthropic","google","deepseek","custom"],id:\.self) { Text($0.capitalized).tag($0) } }
-            if provider == "custom" { TextField("Custom HTTPS endpoint",text:$customEndpoint).textInputAutocapitalization(.never).autocorrectionDisabled() }
-            TextField("Provider model name",text:$model).textInputAutocapitalization(.never).autocorrectionDisabled()
-            SecureField("Temporary provider key",text:$key).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button("Save provider preferences") { Task { await saveSettings() } }.disabled(!ready || busy)
+            Section("AI Settings") {
+                Picker("Provider", selection: Binding(get: { providerID }, set: selectProvider)) {
+                    ForEach(builtInProviders, id: \.self) { Text($0.capitalized).tag($0) }
+                    ForEach(customProviders.compactMap { $0["id"] as? String }, id: \.self) { id in
+                        Text(customProviders.first { $0["id"] as? String == id }?["label"] as? String ?? id).tag("custom:" + id)
+                    }
+                }
+                if provider == "custom", !customEndpoint.isEmpty {
+                    Button("Remove Provider", role: .destructive, action: removeProvider)
+                }
+                if showAddProvider {
+                    TextField("Provider name", text: $newProviderName)
+                    TextField("HTTPS endpoint", text: $newProviderEndpoint).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Button("Add Provider", action: addProvider)
+                } else {
+                    Button("Add Provider") { showAddProvider = true }
+                }
+                if !modelOptions.isEmpty {
+                    Picker("Models", selection: $model) {
+                        if !modelOptions.contains(where: { rawModel($0) == model }) {
+                            Text(model.isEmpty ? "Select a model" : model).tag(model)
+                        }
+                        ForEach(modelOptions.indices, id: \.self) { index in
+                            let entry = modelOptions[index]
+                            Text(entry["name"] as? String ?? rawModel(entry)).tag(rawModel(entry))
+                        }
+                    }
+                }
+                if savedModels.contains(where: { rawModel($0) == model }) {
+                    Button("Remove Model", role: .destructive, action: removeModel)
+                }
+                TextField("Model ID", text: $model).textInputAutocapitalization(.never).autocorrectionDisabled()
+                if showAddModel {
+                    TextField("Model display name", text: $newModelName)
+                    Button("Add Model", action: addModel).disabled(model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } else {
+                    Button("Add Model") { showAddModel = true }
+                }
+                SecureField("Temporary provider key",text:$key).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("Save Settings") { Task { await saveSettings() } }
+            }.disabled(!ready || busy)
             TextField("Describe the collection you need",text:$prompt,axis:.vertical)
-            Button("Generate suggestions") { Task { await generate() } }.disabled(busy || !ready || key.isEmpty || model.isEmpty || prompt.isEmpty)
+            Button("Generate suggestions") { Task { await generate() } }.disabled(busy || !ready || key.isEmpty || model.isEmpty || model.count > 200 || prompt.isEmpty)
             if busy { ProgressView("Waiting for confirmation…") }
             if collection != nil {
                 Section("Review collection") {
@@ -2389,36 +2447,125 @@ private struct NativeAICollectionView: View {
             }
         }.workspaceSurface().navigationTitle("AI collections")
          .task { await load() }
-         .onChange(of:provider) { _,_ in key = "" }
+
     }
     private func load() async {
         do {
             let result = try await session.business { api,token in try await api.operation("collection-ai-settings",token:token,membership:membership) }
             if let record = result as? [String:Any] {
                 version = record["version"] as? Int ?? 0
-                if let stored = record["settings"] as? [String:Any] { settings = stored; if let selected = stored["provider"] as? String,["openai","anthropic","google","deepseek","custom"].contains(selected) { provider = selected }; model = stored["modelId"] as? String ?? ""; if provider == "custom" {
-                    customID = stored["activeCustomProviderId"] as? String ?? customID
-                    customEndpoint = (stored["customProviders"] as? [[String:Any]])?.first { $0["id"] as? String == customID }?["baseUrl"] as? String ?? ""
-                    let prefix = "custom:"+customID+":"; if model.hasPrefix(prefix) { model = String(model.dropFirst(prefix.count)) }
-                } else if model.hasPrefix(provider+":") { model = String(model.dropFirst(provider.count+1)) } }
+                recommendedModels = record["models"] as? [String: [[String: String]]] ?? [:]
+                if let stored = record["settings"] as? [String:Any] {
+                    settings = stored
+                    let selected = stored["provider"] as? String ?? "openai"
+                    let custom = stored["activeCustomProviderId"] as? String ?? ""
+                    let id = selected == "custom" ? "custom:" + custom : selected
+                    selectProvider(id, modelID: stored["modelId"] as? String ?? "")
+                } else {
+                    model = recommendedModels[provider]?.first?["modelId"] ?? ""
+                }
             }
             ready = true
         } catch { message = "Provider preferences could not be loaded. Reopen to retry." }
     }
-    private func saveSettings() async {
-        busy = true; defer { busy = false }
-        settings["provider"] = provider; settings["modelId"] = (provider == "custom" ? "custom:"+customID : provider)+":"+model
-        if provider == "custom" {
-            var providers = settings["customProviders"] as? [[String:Any]] ?? []
-            var definition = providers.first(where:{$0["id"] as? String == customID}) ?? ["id":customID,"label":"Custom provider"]
-            definition["baseUrl"] = customEndpoint
-            if let index=providers.firstIndex(where:{$0["id"] as? String == customID}) { providers[index]=definition } else { providers.append(definition) }
-            settings["customProviders"]=providers; settings["activeCustomProviderId"]=customID
+    private func stripModelPrefix(_ id: String) -> String {
+        let prefix = providerID + ":"
+        return id.hasPrefix(prefix) ? String(id.dropFirst(prefix.count)) : id
+    }
+
+    private func rawModel(_ entry: [String:Any]) -> String {
+        entry["modelId"] as? String ?? stripModelPrefix(entry["id"] as? String ?? "")
+    }
+
+    private func selectProvider(_ id: String) { selectProvider(id, modelID: nil) }
+
+    private func selectProvider(_ id: String, modelID: String?) {
+        var selections = settings["modelIdsByProvider"] as? [String:String] ?? [:]
+        if modelID == nil {
+            selections[providerID] = model.isEmpty ? "" : providerID + ":" + model
+            settings["modelIdsByProvider"] = selections
         }
+        provider = id.hasPrefix("custom:") ? "custom" : id
+        customID = provider == "custom" ? String(id.dropFirst(7)) : ""
+        model = stripModelPrefix(modelID ?? selections[id] ?? recommendedModels[provider]?.first?["modelId"] ?? "")
+        key = ""
+        showAddModel = false
+        newModelName = ""
+    }
+
+    private func addProvider() {
+        let name = newProviderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = newProviderEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 200, endpoint.count <= 2000, customProviders.count < 50,
+              let url = URLComponents(string: endpoint), url.scheme == "https", let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else {
+            message = "Enter a provider name and an HTTPS URL without credentials, a query, or a fragment."
+            return
+        }
+        let id = UUID().uuidString.lowercased()
+        settings["customProviders"] = customProviders + [["id": id, "label": name, "baseUrl": endpoint]]
+        selectProvider("custom:" + id)
+        newProviderName = ""; newProviderEndpoint = ""; showAddProvider = false
+        message = nil
+    }
+
+    private func removeProvider() {
+        let removedID = providerID
+        settings["customProviders"] = customProviders.filter { $0["id"] as? String != customID }
+        settings["customModels"] = customModels.filter { $0["customProviderId"] as? String != customID }
+        selectProvider("openai")
+        var selections = settings["modelIdsByProvider"] as? [String:String] ?? [:]
+        selections.removeValue(forKey: removedID)
+        settings["modelIdsByProvider"] = selections
+    }
+
+    private func removeModel() {
+        let removed = model
+        settings["customModels"] = customModels.filter { entry in
+            !savedModels.contains { $0["id"] as? String == entry["id"] as? String && rawModel($0) == removed }
+        }
+        model = ""
+    }
+
+    private func addModel() {
+        let raw = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = newModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, raw.count <= 200, providerID.count + raw.count < 300, name.count <= 300, customModels.count < 500,
+              !savedModels.contains(where: { rawModel($0) == raw }) else {
+            message = "Enter a unique model ID of up to 200 characters and a display name of up to 300 characters."
+            return
+        }
+        var entry: [String:Any] = ["id": providerID + ":" + raw, "modelId": raw, "name": name.isEmpty ? raw : name,
+                                  "provider": provider, "contextWindow": 0, "source": "manual"]
+        if provider == "custom" { entry["customProviderId"] = customID }
+        settings["customModels"] = customModels + [entry]
+        model = raw; newModelName = ""; showAddModel = false
+        message = nil
+    }
+
+    private func saveSettings() async {
+        let raw = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.count <= 200, providerID.count + raw.count < 300 else { message = "The model ID is too long."; return }
+        busy = true; defer { busy = false }
+        let modelID = raw.isEmpty ? "" : providerID + ":" + raw
+        var updated = settings
+        updated["provider"] = provider
+        updated["modelId"] = modelID
+        updated["activeCustomProviderId"] = provider == "custom" ? customID : nil
+        var selections = updated["modelIdsByProvider"] as? [String:String] ?? [:]
+        selections[providerID] = modelID
+        updated["modelIdsByProvider"] = selections
         do {
-            let result = try await session.business { api,token in try await api.operation("collection-ai-settings",token:token,membership:membership,method:"PUT",body:["version":version,"settings":settings]) }
-            version = (result as? [String:Any])?["version"] as? Int ?? version; message = "Provider preferences saved. The key was not stored."
-        } catch { message = "Preferences were not saved. Reload if they changed elsewhere." }
+            let result = try await session.business { api,token in
+                try await api.operation("collection-ai-settings", token: token, membership: membership, method: "PUT",
+                                        body: ["version": version, "settings": updated])
+            }
+            guard let nextVersion = (result as? [String:Any])?["version"] as? Int else { throw APIError.invalidResponse }
+            version = nextVersion
+            settings = updated
+            model = raw
+            message = "AI settings saved."
+        } catch { message = "Settings could not be saved. Reopen AI collections if they changed elsewhere." }
     }
     private func generate() async {
         busy = true; message = nil; defer { busy = false }
