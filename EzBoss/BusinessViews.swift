@@ -2367,6 +2367,8 @@ private struct NativeAICollectionView: View {
     @State private var settings: [String:Any] = ["provider":"openai","modelId":"","customProviders":[],"customModels":[]]
     @State private var version = 0
     @State private var ready = false
+    @State private var settingsLoadError: String?
+    @State private var canUseSessionSettings = false
     @State private var collection: [String:Any]?
     @State private var preview: [[String:Any]] = []
     @State private var requestID = UUID().uuidString.lowercased()
@@ -2393,6 +2395,15 @@ private struct NativeAICollectionView: View {
         Form {
             if let message { Text(message) }
             Text("Uses your provider account and may incur provider charges. The key is kept only on this screen and sent over HTTPS for this request. Review every suggestion before saving.").font(.caption)
+            if let settingsLoadError {
+                Section {
+                    Text(settingsLoadError)
+                    if canUseSessionSettings { Text("You can use a provider and model for this session while saving is unavailable.") }
+                    Button("Retry loading settings") { Task { await load() } }.disabled(busy)
+                }
+            } else if !ready {
+                ProgressView("Loading saved settings…")
+            }
             Section("AI Settings") {
                 Picker("Provider", selection: Binding(get: { providerID }, set: selectProvider)) {
                     ForEach(builtInProviders, id: \.self) { Text($0.capitalized).tag($0) }
@@ -2432,10 +2443,10 @@ private struct NativeAICollectionView: View {
                     Button("Add Model") { showAddModel = true }
                 }
                 SecureField("Temporary provider key",text:$key).textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("Save Settings") { Task { await saveSettings() } }
-            }.disabled(!ready || busy)
+                Button("Save Settings") { Task { await saveSettings() } }.disabled(!ready)
+            }.disabled((!ready && !canUseSessionSettings) || busy)
             TextField("Describe the collection you need",text:$prompt,axis:.vertical)
-            Button("Generate suggestions") { Task { await generate() } }.disabled(busy || !ready || key.isEmpty || model.isEmpty || model.count > 200 || prompt.isEmpty)
+            Button("Generate suggestions") { Task { await generate() } }.disabled(busy || (!ready && !canUseSessionSettings) || key.isEmpty || model.isEmpty || model.count > 200 || prompt.isEmpty)
             if busy { ProgressView("Waiting for confirmation…") }
             if collection != nil {
                 Section("Review collection") {
@@ -2450,23 +2461,31 @@ private struct NativeAICollectionView: View {
 
     }
     private func load() async {
+        settingsLoadError = nil
+        canUseSessionSettings = false
         do {
             let result = try await session.business { api,token in try await api.operation("collection-ai-settings",token:token,membership:membership) }
-            if let record = result as? [String:Any] {
-                version = record["version"] as? Int ?? 0
-                recommendedModels = record["models"] as? [String: [[String: String]]] ?? [:]
-                if let stored = record["settings"] as? [String:Any] {
-                    settings = stored
-                    let selected = stored["provider"] as? String ?? "openai"
-                    let custom = stored["activeCustomProviderId"] as? String ?? ""
-                    let id = selected == "custom" ? "custom:" + custom : selected
-                    selectProvider(id, modelID: stored["modelId"] as? String ?? "")
-                } else {
-                    model = recommendedModels[provider]?.first?["modelId"] ?? ""
-                }
+            guard let record = result as? [String:Any], let loadedVersion = record["version"] as? Int else { throw APIError.invalidResponse }
+            version = loadedVersion
+            recommendedModels = record["models"] as? [String: [[String: String]]] ?? [:]
+            if let stored = record["settings"] as? [String:Any] {
+                settings = stored
+                let selected = stored["provider"] as? String ?? "openai"
+                let custom = stored["activeCustomProviderId"] as? String ?? ""
+                let id = selected == "custom" ? "custom:" + custom : selected
+                selectProvider(id, modelID: stored["modelId"] as? String ?? "")
+            } else {
+                model = recommendedModels[provider]?.first?["modelId"] ?? ""
             }
             ready = true
-        } catch { message = "Provider preferences could not be loaded. Reopen to retry." }
+        } catch {
+            if let authorizationError = error as? APIError, authorizationError.requiresSignIn {
+                settingsLoadError = authorizationError.message
+            } else {
+                settingsLoadError = "Could not load saved AI settings."
+                canUseSessionSettings = true
+            }
+        }
     }
     private func stripModelPrefix(_ id: String) -> String {
         let prefix = providerID + ":"
