@@ -2028,6 +2028,7 @@ private struct OperationalDetail: View {
                 }
                 if module == .collections {
                     Button("Add / change inventory selection") { editingSelection = true }
+                    Button("Add items with AI") { addingWithAI = true }
                     ForEach(items(row,"itemSelections")) { item in Text("\(item.text("itemName")) × \(item.text("quantity"))") }
                 }
                 if module == .products {
@@ -2086,11 +2087,19 @@ private struct OperationalDetail: View {
         .sheet(isPresented:$editing,onDismiss:{ Task { await load() } }) { NavigationStack { OperationalEditor(session:session,membership:membership,module:module,row:row) } }
         .sheet(isPresented:$managing,onDismiss:{ Task { await load() } }) { if let row { NavigationStack { WorkOrderManagement(session:session,membership:membership,order:row) { managing = false } } } }
         .sheet(isPresented:$editingSelection,onDismiss:{ Task { await load() } }) { if let row { NavigationStack { CollectionSelectionEditor(session:session,membership:membership,collection:row) { editingSelection = false } } } }
+        .sheet(isPresented: $addingWithAI, onDismiss: { Task { await load() } }) {
+            if let row, let collectionID = Int(id) {
+                NavigationStack {
+                    NativeAICollectionView(session: session, membership: membership, collectionID: collectionID, collectionName: row.title)
+                }
+            }
+        }
         .confirmationDialog("Delete this item?",isPresented:$confirmingDelete) { Button("Delete",role:.destructive) { Task { await action("",method:"DELETE") } } }
         .task { await load() }
     }
     @State private var confirmingDelete = false
     @State private var editingSelection = false
+    @State private var addingWithAI = false
     @State private var managing = false
     private func items(_ row: OperationRow,_ key: String) -> [OperationRow] { (row.value[key] as? [[String:Any]] ?? []).map { OperationRow(value:$0) } }
     private func load() async {
@@ -2351,8 +2360,11 @@ private struct InventoryHierarchyField: View {
 }
 
 private struct NativeAICollectionView: View {
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var session: Session
     let membership: String
+    var collectionID: Int? = nil
+    var collectionName = ""
     @State private var provider = "openai"
     @State private var model = ""
     @State private var key = ""
@@ -2373,6 +2385,7 @@ private struct NativeAICollectionView: View {
     @State private var preview: [[String:Any]] = []
     @State private var requestID = UUID().uuidString.lowercased()
     @State private var busy = false
+    @State private var appendUnconfirmed = false
     @State private var message: String?
     private let builtInProviders = ["openai", "anthropic", "google", "deepseek"]
     private var customProviders: [[String:Any]] { settings["customProviders"] as? [[String:Any]] ?? [] }
@@ -2445,18 +2458,40 @@ private struct NativeAICollectionView: View {
                 SecureField("Temporary provider key",text:$key).textInputAutocapitalization(.never).autocorrectionDisabled()
                 Button("Save Settings") { Task { await saveSettings() } }.disabled(!ready)
             }.disabled((!ready && !canUseSessionSettings) || busy)
-            TextField("Describe the collection you need",text:$prompt,axis:.vertical)
-            Button("Generate suggestions") { Task { await generate() } }.disabled(busy || (!ready && !canUseSessionSettings) || key.isEmpty || model.isEmpty || model.count > 200 || prompt.isEmpty)
+            if collectionID != nil { Text(collectionName).font(.headline) }
+            TextField(collectionID == nil ? "Describe the collection you need" : "Describe what to add", text: $prompt, axis: .vertical)
+                .disabled(busy || appendUnconfirmed)
+            Button("Generate suggestions") { Task { await generate() } }.disabled(busy || appendUnconfirmed || (!ready && !canUseSessionSettings) || key.isEmpty || model.isEmpty || model.count > 200 || prompt.isEmpty)
             if busy { ProgressView("Waiting for confirmation…") }
             if collection != nil {
                 Section("Review collection") {
-                    TextField("Name",text:Binding(get:{collection?["name"] as? String ?? ""},set:{collection?["name"] = $0}))
-                    TextField("Description",text:Binding(get:{collection?["description"] as? String ?? ""},set:{collection?["description"] = $0}),axis:.vertical)
-                    ForEach(preview.indices,id:\.self) { index in Text("\(preview[index]["name"] as? String ?? "Inventory") × \(String(describing:preview[index]["quantity"] ?? 0))") }
-                    Button("Save reviewed collection") { Task { await save() } }.disabled(busy)
+                    if collectionID == nil {
+                        TextField("Name",text:Binding(get:{collection?["name"] as? String ?? ""},set:{collection?["name"] = $0}))
+                        TextField("Description",text:Binding(get:{collection?["description"] as? String ?? ""},set:{collection?["description"] = $0}),axis:.vertical)
+                    }
+                    if collectionID != nil && preview.isEmpty { Text("No new inventory items to add. Try a different prompt.") }
+                    ForEach(preview.indices, id: \.self) { index in
+                        HStack {
+                            Text("\(preview[index]["name"] as? String ?? "Inventory") × \(String(describing: preview[index]["quantity"] ?? 0))")
+                            if collectionID != nil {
+                                Spacer()
+                                Button("Remove", role: .destructive) { removeSuggestion(at: index) }
+                                    .buttonStyle(.borderless).disabled(busy || appendUnconfirmed)
+                            }
+                        }
+                    }
+                    Button(appendUnconfirmed ? "Retry adding items" : collectionID == nil ? "Save reviewed collection" : "Add to Collection") {
+                        Task { await save() }
+                    }.disabled(busy || (collectionID != nil && preview.isEmpty))
                 }
             }
-        }.workspaceSurface().navigationTitle("AI collections")
+        }.workspaceSurface().navigationTitle(collectionID == nil ? "AI collections" : "Add items with AI")
+         .interactiveDismissDisabled(busy)
+         .toolbar {
+             if collectionID != nil {
+                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(busy) }
+             }
+         }
          .task { await load() }
 
     }
@@ -2586,21 +2621,56 @@ private struct NativeAICollectionView: View {
             message = "AI settings saved."
         } catch { message = "Settings could not be saved. Reopen AI collections if they changed elsewhere." }
     }
+    private func removeSuggestion(at index: Int) {
+        guard var items = collection?["items"] as? [[String: Any]], items.indices.contains(index) else { return }
+        items.remove(at: index)
+        collection?["items"] = items
+        preview.remove(at: index)
+        requestID = UUID().uuidString.lowercased()
+    }
+
     private func generate() async {
         busy = true; message = nil; defer { busy = false }
         do {
             let result: Any
             if provider == "custom" {
-                let context = try await session.business { api,token in try await api.operation("native-collection-ai/inventory",token:token,membership:membership) }
+                let query = collectionID.map { "?collectionId=\($0)" } ?? ""
+                let context = try await session.business { api, token in
+                    try await api.operation("native-collection-ai/inventory" + query, token: token, membership: membership)
+                }
                 guard let inventory=context as? [String:Any] else { throw APIError.invalidResponse }
                 result = try await session.business { api,_ in try await api.customCollection(endpoint:customEndpoint,providerKey:key,model:model,prompt:prompt,inventory:inventory) }
-            } else { result = try await session.business { api,token in try await api.operation("native-collection-ai/generate",token:token,membership:membership,method:"POST",body:["provider":provider,"model":model,"prompt":prompt],providerKey:key) } }
+            } else {
+                var body: [String: Any] = ["provider": provider, "model": model, "prompt": prompt]
+                if let collectionID { body["collectionId"] = collectionID }
+                result = try await session.business { api, token in
+                    try await api.operation("native-collection-ai/generate", token: token, membership: membership, method: "POST", body: body, providerKey: key)
+                }
+            }
             guard let object = result as? [String:Any],let proposal = object["collection"] as? [String:Any],let rows = object["preview"] as? [[String:Any]] else { throw APIError.invalidResponse }
             collection = proposal; preview = rows; requestID = UUID().uuidString.lowercased()
         } catch { message = "Generation did not complete. Your prompt and previous review are preserved. Check provider/model and retry." }
     }
     private func save() async {
-        guard let collection else { return }; busy = true; defer { busy = false }
+        guard let collection, !busy else { return }
+        busy = true; defer { busy = false }
+        if let collectionID {
+            guard let items = collection["items"] as? [[String: Any]], !items.isEmpty else { return }
+            appendUnconfirmed = true
+            do {
+                _ = try await session.business { api, token in
+                    try await api.operation("native-collection-ai/append", token: token, membership: membership, method: "POST",
+                                            body: ["requestId": requestID, "collectionId": collectionID, "items": items])
+                }
+                dismiss()
+            } catch APIError.conflict {
+                appendUnconfirmed = false
+                message = "The additions could not be saved. Generate fresh suggestions and try again."
+            } catch {
+                message = "Save was not confirmed. Retry adding the same items."
+            }
+            return
+        }
         do {
             _ = try await session.business { api,token in try await api.operation("native-collection-ai/save",token:token,membership:membership,method:"POST",body:["requestId":requestID,"collection":collection]) }
             self.collection = nil; preview = []; message = "Collection saved. Open Collections to edit quantities or import it into a draft."
