@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import CoreLocation
 
 @MainActor
 final class BusinessModel: ObservableObject {
@@ -772,6 +773,415 @@ private struct ProjectWorkOrdersSection: View {
     }
 }
 
+private struct ProjectInventoryPurchasing: View {
+    enum SectionTab: String, CaseIterable {
+        case inventory = "Inventory"
+        case purchasing = "Purchasing"
+        case shipping = "Shipping & Receiving"
+    }
+
+    let session: Session
+    let membership: String
+    let projectID: String
+    let archived: Bool
+    @State var tab: SectionTab = .inventory
+    @State private var search = ""
+    @State private var page = 1
+    @State private var revision = 0
+    @State private var orderFilter: String?
+    @State private var rows: [OperationRow]?
+    @State private var more = false
+    @State private var canAssign = false
+    @State private var canOrder = false
+    @State private var canManage = false
+    @State private var canChangeStatus = false
+    @State private var error: String?
+    @State private var editor: ProjectInventoryEditor.Entry?
+
+    private var projectPath: String { "projects/\(projectID)" }
+    private var requestPath: String {
+        var url = URLComponents()
+        if tab == .inventory {
+            url.path = "\(projectPath)/inventory"
+            url.queryItems = [.init(name: "search", value: search), .init(name: "page", value: String(page))]
+        } else {
+            url.path = "purchase-orders"
+            url.queryItems = [.init(name: "projectId", value: projectID), .init(name: "limit", value: "25"),
+                              .init(name: "offset", value: String((page - 1) * 25))]
+            if let orderFilter { url.queryItems?.append(.init(name: "orderId", value: orderFilter)) }
+        }
+        return url.string ?? url.path
+    }
+
+    var body: some View {
+        List {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(SectionTab.allCases, id: \.self) { section in
+                        Button(section.rawValue) { changeTab(section) }
+                            .buttonStyle(.bordered)
+                            .tint(tab == section ? WorkspaceDesign.primary : .secondary)
+                            .accessibilityAddTraits(tab == section ? .isSelected : [])
+                    }
+                }
+            }
+            if tab == .inventory {
+                TextField("Search name or SKU", text: $search)
+                    .onChange(of: search) { _, _ in page = 1 }
+            } else if orderFilter != nil {
+                Button("Show all purchase orders") { changeTab(tab) }
+            }
+            if let error {
+                Text(error).foregroundStyle(.red)
+                Button("Retry") { revision += 1 }
+            } else if let rows {
+                if rows.isEmpty { Text(tab == .inventory ? "No products found." : "No linked purchase orders.") }
+                ForEach(rows) { row in
+                    if tab == .inventory { inventoryRow(row) } else { purchaseRow(row) }
+                }
+                if page > 1 || more {
+                    HStack {
+                        Button("Previous") { page -= 1 }.disabled(page == 1)
+                        Spacer()
+                        Text("Page \(page)")
+                        Spacer()
+                        Button("Next") { page += 1 }.disabled(!more)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .workspaceSurface()
+        .navigationTitle(tab == .shipping ? tab.rawValue : "Inventory & Purchasing")
+        .task(id: "\(requestPath):\(revision)") { await load() }
+        .onAppear { revision += 1 }
+        .refreshable { await load() }
+        .sheet(item: $editor) { entry in
+            ProjectInventoryEditor(session: session, membership: membership, projectPath: projectPath, entry: entry) {
+                if entry.mode == .assign { page = 1 }
+                revision += 1
+            }
+        }
+    }
+
+    private func changeTab(_ section: SectionTab, orderID: String? = nil) {
+        tab = section
+        orderFilter = orderID
+        page = 1
+    }
+
+    private func load() async {
+        let path = requestPath
+        rows = nil
+        error = nil
+        do {
+            let data = try await session.business { api, token in
+                try await api.operation(path, token: token, membership: membership)
+            }
+            guard !Task.isCancelled, requestPath == path else { return }
+            let object = data as? [String: Any]
+            let items = try APIClient.operationRows(data)
+            canAssign = !archived && (object?["canAssign"] as? Bool == true)
+            canOrder = !archived && (object?["canOrder"] as? Bool == true)
+            canManage = !archived && (object?["canManage"] as? Bool == true)
+            canChangeStatus = !archived && (object?["canChangeStatus"] as? Bool == true)
+            let total = (object?["pagination"] as? [String: Any])?["total"] as? Int ?? 0
+            more = tab == .inventory ? (object?["hasMore"] as? Bool == true) : page * 25 < total
+            rows = items
+        } catch {
+            if !Task.isCancelled, requestPath == path { self.error = (error as? APIError)?.message ?? "Could not load project records." }
+        }
+    }
+
+    private func inventoryRow(_ row: OperationRow) -> some View {
+        let orders = (row.value["orders"] as? [[String: Any]] ?? []).map { OperationRow(value: $0) }
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(row.title).font(.headline)
+            Text([row.text("sku"), row.text("unit")].filter { !$0.isEmpty }.joined(separator: " · "))
+                .foregroundStyle(.secondary)
+            Text("\(row.text("available")) available · \(row.text("assignedQuantity")) assigned to this project")
+            ForEach(orders) { order in
+                Button("\(order.title) · \(order.text("status").replacingOccurrences(of: "_", with: " "))") {
+                    changeTab(.purchasing, orderID: order.id)
+                }
+            }
+            if canAssign && ((Double(row.text("available")) ?? 0) > 0 || (Double(row.text("assignedQuantity")) ?? 0) > 0) {
+                Button("Edit assignment") { editor = .init(row: row, mode: .assign) }
+            }
+            if canOrder {
+                Button(orders.isEmpty ? "Create purchase order" : "Create additional order") { editor = .init(row: row, mode: .order) }
+            }
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private func purchaseRow(_ row: OperationRow) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(row.title).font(.headline)
+            Text(row.text("status").replacingOccurrences(of: "_", with: " ").capitalized)
+            LabeledContent("Supplier", value: value(row, "vendor"))
+            LabeledContent("Cost", value: Double(row.text("total"))?.formatted(.currency(code: "USD")) ?? "—")
+            LabeledContent("Order date", value: value(row, "orderedAt", date: true))
+            LabeledContent("Ordered by", value: value(row, "orderedByName"))
+            LabeledContent("Expected delivery", value: value(row, "expectedDeliveryDate", date: true))
+            if tab == .shipping {
+                ForEach(ProjectInventoryEditor.shipmentFields, id: \.key) { field in
+                    LabeledContent(field.label, value: value(row, field.key))
+                }
+                let receivers = (row.value["receivedByNames"] as? [String] ?? []).joined(separator: ", ")
+                LabeledContent("Received by", value: receivers.isEmpty ? "—" : receivers)
+                LabeledContent("Received on", value: value(row, "receivedAt", date: true))
+                if canManage { Button("Edit shipping details") { editor = .init(row: row, mode: .shipment) } }
+                Button("View in Purchasing") { changeTab(.purchasing, orderID: row.id) }
+            } else {
+                NavigationLink("Manage purchase order") {
+                    OperationalDetail(session: session, membership: membership, module: .purchasing, id: row.id,
+                                      readOnlyPurchase: !canChangeStatus)
+                }
+                Button("Shipping & Receiving") { changeTab(.shipping, orderID: row.id) }
+            }
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private func value(_ row: OperationRow, _ key: String, date: Bool = false) -> String {
+        let value = row.text(key)
+        return value.isEmpty ? "—" : date ? String(value.prefix(10)) : value
+    }
+}
+
+private struct ProjectInventoryEditor: View {
+    enum Mode { case assign, order, shipment }
+    struct Entry: Identifiable {
+        let row: OperationRow
+        let mode: Mode
+        var id: String { row.id }
+    }
+
+    static let shipmentFields = [
+        (key: "shippingContact", label: "Shipping contact"), (key: "shipFrom", label: "Ship from"),
+        (key: "receivingContact", label: "Receiving contact"), (key: "shipTo", label: "Ship to"),
+    ]
+    let session: Session
+    let membership: String
+    let projectPath: String
+    let entry: Entry
+    let onSaved: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var quantity = ""
+    @State private var supplier = ""
+    @State private var deliveryDate = ""
+    @State private var shipping: [String: String] = [:]
+    @State private var requestID = UUID()
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Text(entry.row.title).font(.headline)
+                if entry.mode != .shipment {
+                    TextField("Quantity", text: $quantity).keyboardType(.decimalPad)
+                }
+                if entry.mode == .order { TextField("Supplier", text: $supplier) }
+                if entry.mode == .shipment {
+                    ForEach(Self.shipmentFields, id: \.key) { field in
+                        TextField(field.label, text: Binding(get: { shipping[field.key, default: ""] },
+                                                            set: { shipping[field.key] = $0 }))
+                    }
+                }
+                if entry.mode != .assign {
+                    TextField("Expected delivery (YYYY-MM-DD)", text: $deliveryDate).keyboardType(.numbersAndPunctuation)
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+                Button(entry.mode == .order ? "Create draft" : "Save") { Task { await save() } }
+            }
+            .disabled(busy)
+            .navigationTitle(entry.mode == .assign ? "Project assignment" : entry.mode == .order ? "New purchase order" : "Shipment details")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(busy) } }
+            .interactiveDismissDisabled(busy)
+        }
+        .onAppear {
+            quantity = entry.mode == .assign ? entry.row.text("assignedQuantity") : "1"
+            deliveryDate = String(entry.row.text("expectedDeliveryDate").prefix(10))
+            shipping = Dictionary(uniqueKeysWithValues: Self.shipmentFields.map { ($0.key, entry.row.text($0.key)) })
+        }
+    }
+
+    private func save() async {
+        let row = entry.row
+        let date: Any = deliveryDate.isEmpty ? NSNull() : deliveryDate
+        let path: String
+        let method: String
+        let body: [String: Any]
+        switch entry.mode {
+        case .assign, .order:
+            guard let amount = Decimal(string: quantity, locale: .current), !amount.isNaN,
+                  amount >= (entry.mode == .assign ? 0 : 0.01), let productID = Int(row.id) else {
+                error = "Enter a valid quantity."
+                return
+            }
+            let number = NSDecimalNumber(decimal: amount)
+            if entry.mode == .assign {
+                path = "\(projectPath)/inventory/\(productID)"
+                method = "PUT"
+                body = ["quantity": number, "previousQuantity": row.value["assignedQuantity"] ?? 0]
+            } else {
+                path = "\(projectPath)/inventory/orders"
+                method = "POST"
+                body = ["quantity": number, "productId": productID, "vendor": supplier,
+                        "expectedDeliveryDate": date, "requestId": requestID.uuidString.lowercased()]
+            }
+        case .shipment:
+            path = "\(projectPath)/shipments/\(row.id)"
+            method = "PATCH"
+            var fields: [String: Any] = shipping
+            fields["version"] = row.value["version"]
+            fields["expectedDeliveryDate"] = date
+            body = fields
+        }
+        busy = true
+        error = nil
+        defer { busy = false }
+        do {
+            _ = try await session.business { api, token in
+                try await api.operation(path, token: token, membership: membership, method: method, body: body)
+            }
+            onSaved()
+            dismiss()
+        } catch {
+            self.error = (error as? APIError)?.message ?? "Save could not be confirmed. Check the details and retry."
+        }
+    }
+}
+
+private struct ProjectTeam: View {
+    let session: Session
+    let membership: String
+    let projectID: String
+    let canAdd: Bool
+    @State private var members: [OperationRow]?
+    @State private var workOrdersVisible = false
+    @State private var adding = false
+    @State private var busy = false
+    @State private var contact = ""
+    @State private var error: String?
+
+    private var path: String { "projects/\(projectID)/team" }
+
+    var body: some View {
+        List {
+            if let error { Text(error).foregroundStyle(.red) }
+            if let members {
+                if members.isEmpty { Text("This project has no team members yet.") }
+                if canAdd {
+                    if adding {
+                        TextField("Employee email or phone number", text: $contact)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .disabled(busy)
+                        Button("Add member") { Task { await add() } }
+                            .disabled(busy || contact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("Cancel") { adding = false; error = nil }.disabled(busy)
+                    } else {
+                        Button(members.isEmpty ? "Add members to the team!" : "Add team member") { adding = true }
+                    }
+                }
+                if !workOrdersVisible { Text("Work order details require work order access.") }
+                ForEach(members) { member in
+                    DisclosureGroup(member.text("name")) {
+                        let assignments = rows(member, "assignments")
+                        if workOrdersVisible && assignments.isEmpty { Text("No linked work order assignments.") }
+                        ForEach(assignments) { assignment in
+                            NavigationLink("Work order \(assignment.text("workOrderNumber"))") {
+                                OperationalDetail(session: session, membership: membership, module: .workOrders,
+                                                  id: assignment.text("workOrderId"))
+                            }
+                            Text("Assigned tasks").font(.headline)
+                            let tasks = rows(assignment, "tasks")
+                            if tasks.isEmpty { Text("No tasks assigned.") }
+                            ForEach(tasks) { task in
+                                Text(task.text("name") + (task.value["completed"] as? Bool == true ? " (completed)" : ""))
+                            }
+                            Text("Recent workdays").font(.headline)
+                            let days = rows(assignment, "days")
+                            if days.isEmpty { Text("No workdays recorded.") }
+                            ForEach(days) { day in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(day.text("localDate")).fontWeight(.semibold)
+                                    Text("\(time(day, "clockInAt")) to \(time(day, "clockOutAt")) · Worked \(duration(day, "netWorkedMs"))")
+                                    Text("Break \(duration(day, "breakDurationMs")) · Lunch \(duration(day, "lunchDurationMs"))")
+                                    if let location = day.value["location"] as? [String: Double],
+                                       let latitude = location["latitude"], let longitude = location["longitude"] {
+                                        Text(String(format: "Clock-in GPS %.5f, %.5f", latitude, longitude))
+                                    } else {
+                                        Text("Clock-in GPS unavailable")
+                                    }
+                                }
+                                .font(.subheadline)
+                            }
+                        }
+                    }
+                }
+            } else if error != nil {
+                Button("Retry") { Task { await load() } }
+            } else {
+                ProgressView("Loading team…")
+            }
+        }
+        .navigationTitle("Team")
+        .task(id: path) { await load() }
+        .refreshable { await load() }
+    }
+
+    private func rows(_ row: OperationRow, _ key: String) -> [OperationRow] {
+        (row.value[key] as? [[String: Any]] ?? []).map { OperationRow(value: $0) }
+    }
+
+    private func duration(_ day: OperationRow, _ key: String) -> String {
+        let minutes = (day.value[key] as? NSNumber)?.intValue ?? 0
+        return "\(minutes / 3_600_000)h \(minutes / 60_000 % 60)m"
+    }
+
+    private func time(_ day: OperationRow, _ key: String) -> String {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = parser.date(from: day.text(key)) else { return "in progress" }
+        let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(identifier: day.text("timezone"))
+        formatter.timeStyle = .short
+        return formatter.string(from: date)
+    }
+
+    private func load() async {
+        error = nil
+        do {
+            let result = try await session.business { api, token in
+                try await api.operation(path, token: token, membership: membership)
+            }
+            let team = OperationRow(value: result as? [String: Any] ?? [:])
+            members = rows(team, "members")
+            workOrdersVisible = team.value["workOrdersVisible"] as? Bool == true
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func add() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            _ = try await session.business { api, token in
+                try await api.operation(path, token: token, membership: membership, method: "POST", body: ["contact": contact])
+            }
+            contact = ""
+            adding = false
+            await load()
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
 private struct ProjectInspections: View {
     let session: Session
     let membership: String
@@ -784,6 +1194,11 @@ private struct ProjectInspections: View {
     @State private var saving = false
     @State private var requestID = UUID()
     @State private var location = ""
+    @State private var inspectorName = ""
+    @State private var previous = false
+    @State private var notes = ""
+    @State private var punchListID: String?
+    @State private var showingPunchList = false
     @State private var date = Date.now
     @State private var requiredItems = ""
     @State private var editingInspectionID: String?
@@ -797,52 +1212,93 @@ private struct ProjectInspections: View {
                 Button {
                     requestID = UUID()
                     location = ""
+                    inspectorName = ""
+                    previous = false
+                    notes = ""
                     date = .now
                     requiredItems = ""
                     editingInspectionID = nil
                     saveError = nil
                     editing = true
                 } label: {
-                    Label("Add Upcoming Inspection", systemImage: "plus")
+                    Label("Add Inspection", systemImage: "plus")
                 }
+                .disabled(saving)
+                if let saveError { Text(saveError).foregroundStyle(.red) }
             }
             if canAdd && editing && editingInspectionID == nil {
                 Section {
-                    TextField("Location", text: $location)
+                    VStack(spacing: 8) {
+                        ForEach([true, false], id: \.self) { isPrevious in
+                            Button {
+                                previous = isPrevious
+                            } label: {
+                                Text(inspectionLabel(previous: isPrevious))
+                                    .font(.headline)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .foregroundStyle(previous == isPrevious ? Color.white : Color.accentColor)
+                                    .background(previous == isPrevious ? Color.accentColor : Color.accentColor.opacity(0.12),
+                                                in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityAddTraits(previous == isPrevious ? .isSelected : [])
+                        }
+                    }
+                    TextField("Inspector name", text: $inspectorName)
                     DatePicker("Date", selection: $date, displayedComponents: .date)
+                    TextField("Location (optional)", text: $location)
                     requiredItemsEditor
                 }
                 .disabled(saving)
             }
             if let rows {
-                if rows.isEmpty { Text("No inspections scheduled.").foregroundStyle(.secondary) }
+                if rows.isEmpty { Text("No inspections yet.").foregroundStyle(.secondary) }
                 ForEach(rows) { row in
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(row.text("location"))
+                        let previousInspection = row.text("inspectionType") == "previous" ||
+                            (row.text("inspectionType").isEmpty && row.text("scheduledDate") < dateString(.now))
+                        Text(inspectionLabel(previous: previousInspection)).font(.headline)
+                        if !row.text("inspectorName").isEmpty { Text(row.text("inspectorName")) }
                         Text(row.text("scheduledDate")).font(.subheadline).foregroundStyle(.secondary)
+                        if !row.text("location").isEmpty { Text(row.text("location")) }
                         let items = row.text("requiredItems")
+                        let savedNotes = row.text("notes")
                         if canAdd && editing && editingInspectionID == row.id {
                             requiredItemsEditor
                                 .disabled(saving)
                         } else {
+                            if !savedNotes.isEmpty {
+                                Text("Notes").font(.subheadline.bold())
+                                Text(savedNotes)
+                            }
                             if !items.isEmpty {
                                 Text("Required Items").font(.subheadline.bold())
                                 Text(items)
                             }
                             if canAdd && !editing {
-                                Button(items.isEmpty ? "Add Required Items" : "Edit Required Items") {
+                                Button("Edit Notes & Required Items") {
                                     editingInspectionID = row.id
                                     requiredItems = items
+                                    notes = savedNotes
                                     saveError = nil
                                     editing = true
                                 }
                                 .buttonStyle(.borderless)
+                                .disabled(saving)
                             }
                         }
                     }
                     NavigationLink("Update Notes") {
                         ProjectUpdateNotes(session: session, membership: membership,
                                            path: "\(path)/\(row.id)/notes", title: "Update Notes", canAdd: canAdd)
+                    }
+                    .disabled(editing || saving)
+                    let hasPunchList = row.value["hasPunchList"] as? Bool == true
+                    if hasPunchList || canAdd {
+                        Button(hasPunchList ? "Open Punch List" : "Create punchlist") {
+                            Task { await openPunchList(row, exists: hasPunchList) }
+                        }
+                        .disabled(editing || saving)
                     }
                 }
             } else if let loadError {
@@ -855,20 +1311,67 @@ private struct ProjectInspections: View {
         }
         .workspaceSurface()
         .navigationTitle("Inspections")
+        .navigationDestination(isPresented: $showingPunchList) {
+            if let punchListID {
+                ProjectUpdateNotes(session: session, membership: membership,
+                                   path: "\(path)/\(punchListID)/punch-list/notes",
+                                   title: "Inspection Punch List", canAdd: canAdd, punchList: true, inspectionPunchList: true)
+            }
+        }
         .task { await load() }
     }
 
+    private func inspectionLabel(previous: Bool) -> String {
+        previous ? "Previous Inspection" : "Upcoming Inspection"
+    }
+
+    private func dateString(_ value: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: value)
+    }
+
+    private func openPunchList(_ row: OperationRow, exists: Bool) async {
+        guard !editing, !saving else { return }
+        if !exists {
+            guard canAdd else { return }
+            saving = true
+            saveError = nil
+            defer { saving = false }
+            let endpoint = "\(path)/\(row.id)/punch-list"
+            do {
+                _ = try await session.business { api, token in
+                    try await api.operation(endpoint, token: token, membership: membership, method: "POST", body: [:])
+                }
+                var value = row.value
+                value["hasPunchList"] = true
+                rows = rows?.map { $0.id == row.id ? OperationRow(value: value) : $0 }
+            } catch is CancellationError {
+                return
+            } catch {
+                saveError = (error as? APIError)?.message ?? "Could not create the punch list."
+                return
+            }
+        }
+        punchListID = row.id
+        showingPunchList = true
+    }
+
     private var validDraft: Bool {
-        requiredItems.utf16.count <= 4000 &&
-            (editingInspectionID != nil || (!trimmedLocation.isEmpty && trimmedLocation.utf16.count <= 250))
+        let name = inspectorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return requiredItems.utf16.count <= 4000 && notes.utf16.count <= 4000 &&
+            (editingInspectionID != nil || (!name.isEmpty && name.utf16.count <= 250 && trimmedLocation.utf16.count <= 250))
     }
 
     private var requiredItemsEditor: some View {
         Group {
+            TextField("Notes", text: $notes, axis: .vertical)
+                .lineLimit(3...8)
             TextField("Required Items", text: $requiredItems, axis: .vertical)
                 .lineLimit(3...8)
             if let saveError { Text(saveError).foregroundStyle(.red) }
-            Button(saving ? "Saving…" : editingInspectionID == nil ? "Save Inspection" : "Save Required Items") {
+            Button(saving ? "Saving…" : "Save Inspection") {
                 Task { await save() }
             }
             .buttonStyle(.borderless)
@@ -897,15 +1400,13 @@ private struct ProjectInspections: View {
         saving = true
         saveError = nil
         defer { saving = false }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
         let editingID = editingInspectionID
         let endpoint = editingID.map { "\(path)/\($0)" } ?? path
         let body = editingID == nil
-            ? ["id": requestID.uuidString, "location": trimmedLocation, "scheduledDate": formatter.string(from: date),
-               "requiredItems": requiredItems]
-            : ["requiredItems": requiredItems]
+            ? ["id": requestID.uuidString, "location": trimmedLocation, "scheduledDate": dateString(date),
+               "inspectorName": inspectorName.trimmingCharacters(in: .whitespacesAndNewlines),
+               "inspectionType": previous ? "previous" : "upcoming", "notes": notes, "requiredItems": requiredItems]
+            : ["requiredItems": requiredItems, "notes": notes]
         do {
             let result = try await session.business { api, token in
                 try await api.operation(endpoint, token: token, membership: membership, method: editingID == nil ? "POST" : "PATCH", body: body)
@@ -932,6 +1433,7 @@ private struct ProjectUpdateNotes: View {
     let canAdd: Bool
     var punchList = false
     var projectID: String? = nil
+    var inspectionPunchList = false
     @State private var addingItem = false
     @State private var statusError: String?
     @State private var rows: [OperationRow]?
@@ -950,14 +1452,14 @@ private struct ProjectUpdateNotes: View {
             if let rows {
                 if punchList {
                     let items = rows.compactMap { $0.value["completed"] as? Bool }
-                    Text(items.isEmpty ? "No prep items yet." : "\(items.filter { !$0 }.count) of \(items.count) items open")
+                    Text(items.isEmpty ? (inspectionPunchList ? "No punch-list items yet." : "No prep items yet.") : "\(items.filter { !$0 }.count) of \(items.count) items open")
                         .foregroundStyle(.secondary)
                     if let statusError { Text(statusError).foregroundStyle(.red) }
                 }
                 if canAdd {
                     Section {
                         if requestID != nil {
-                            TextField(addingItem ? "What needs to be done before inspection?" : "Update note", text: $note, axis: .vertical)
+                            TextField(addingItem ? (inspectionPunchList ? "What needs to be done?" : "What needs to be done before inspection?") : "Update note", text: $note, axis: .vertical)
                                 .lineLimit(3...8)
                             if let saveError { Text(saveError).foregroundStyle(.red) }
                             Button(saving ? "Saving…" : (addingItem ? "Save Item" : "Save Note")) { Task { await save() } }
@@ -965,9 +1467,11 @@ private struct ProjectUpdateNotes: View {
                             Button("Cancel", role: .cancel) { requestID = nil }
                         } else {
                             if punchList {
-                                Button("Add Prep Item") { startDraft(addingItem: true) }
+                                Button(inspectionPunchList ? "Add Punch-list Item" : "Add Prep Item") { startDraft(addingItem: true) }
                             }
-                            Button("Add Update Note") { startDraft(addingItem: false) }
+                            if !inspectionPunchList {
+                                Button("Add Update Note") { startDraft(addingItem: false) }
+                            }
                         }
                     }
                     .disabled(saving)
@@ -1228,6 +1732,11 @@ private struct ClaimJobView: View {
         List { DocumentClaims(session: session, membership: membership, target: .job(jobId), canWrite: canWrite) }
             .workspaceSurface().navigationTitle("Claim history")
     }
+}
+
+private func parseDocumentHistoryDate(_ value: String) -> Date? {
+    (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+        ?? (try? Date.ISO8601FormatStyle().parse(value))
 }
 
 private func claimLoggedDate(_ value: String) -> String {
@@ -1495,12 +2004,45 @@ private struct DocumentDetail: View {
                         .id(document.id)
                 }
                 if selectedTab == "History" {
-                Section("History") {
-                    ForEach(Array((document.revisionsHistory ?? []).enumerated()), id: \.offset) { _, event in
-                        VStack(alignment: .leading) { Text(event.changes); Text("\(event.modifiedByName ?? "Actor recorded") · \(event.date)").font(.caption) }
+                    let events = document.revisionsHistory ?? []
+                    let days = Dictionary(grouping: events) { event in
+                        parseDocumentHistoryDate(event.date).map { Calendar.current.startOfDay(for: $0) }
                     }
-                }
-                    if document.revisionsHistory?.isEmpty != false { Text("No revision history yet.").foregroundStyle(.secondary) }
+                    if events.isEmpty {
+                        Text("No revision history yet.").foregroundStyle(.secondary)
+                    }
+                    ForEach(days.keys.sorted { ($0 ?? .distantFuture) < ($1 ?? .distantFuture) }, id: \.self) { day in
+                        Section(day?.formatted(date: .abbreviated, time: .omitted) ?? "Unknown date") {
+                            ForEach(Array((days[day] ?? []).enumerated()), id: \.offset) { _, event in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(event.changes)
+                                    let timestamp = parseDocumentHistoryDate(event.date)
+                                    Text("\(event.modifiedByName ?? "Actor recorded") · \(timestamp?.formatted(date: .omitted, time: .shortened) ?? event.date)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    ForEach(Array((event.details?.historyChanges ?? []).enumerated()), id: \.offset) { _, change in
+                                        let removed = change.kind == "removed"
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(removed ? "Removed" : "Added").fontWeight(.semibold)
+                                            Text(change.label).strikethrough(removed)
+                                            if let quantity = change.quantity, let unitPrice = change.unitPrice, let total = change.total {
+                                                Text("\(quantity.formatted()) × \(unitPrice.formatted(.currency(code: "USD"))) = \(total.formatted(.currency(code: "USD")))")
+                                                    .strikethrough(removed)
+                                            }
+                                            if let notes = change.notes, !notes.isEmpty { Text(notes) }
+                                        }
+                                        .font(.subheadline)
+                                        .padding(.leading, 8)
+                                        .overlay(alignment: .leading) {
+                                            RoundedRectangle(cornerRadius: 1)
+                                                .fill(removed ? Color.red : Color.green)
+                                                .frame(width: 2)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if selectedTab == "Timeline" {
                     let views = document.customerViews ?? []
@@ -1821,6 +2363,28 @@ private enum OperationalModule: String, CaseIterable, Identifiable {
     var inventory: Bool { [.products,.labor,.tools,.equipment].contains(self) }
 }
 
+private struct ProjectWorkOrderRow: View {
+    let row: OperationRow
+
+    var body: some View {
+        let created = row.text("createdAt")
+        let estimate = row.text("estimateNumber")
+        let status = row.text("status").replacingOccurrences(of: "-", with: " ").capitalized
+        VStack(alignment: .leading, spacing: 5) {
+            Text(row.title).font(.headline)
+            if !row.text("customerName").isEmpty { Text(row.text("customerName")).font(.body) }
+            Text([created.isEmpty ? "Date unavailable" : claimLoggedDate(created),
+                  estimate.isEmpty ? "" : "Estimate \(estimate)"].filter { !$0.isEmpty }.joined(separator: " · "))
+                .font(.subheadline).foregroundStyle(.secondary)
+            Text(status.isEmpty ? "Status unavailable" : status)
+                .font(.subheadline).foregroundStyle(WorkspaceDesign.primary)
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(WorkspaceDesign.orange.opacity(0.1)).clipShape(Capsule())
+        }
+        .contentShape(Rectangle())
+    }
+}
+
 private struct OperationalBrowser: View {
     @ObservedObject var session: Session
     let membership: String
@@ -1830,8 +2394,20 @@ private struct OperationalBrowser: View {
     @State private var error: String?
     @State private var loading = false
     @State private var search = ""
+    @State private var status = ""
+    private var projectWorkOrders: Bool { projectID != nil && module == .workOrders }
     @State private var creating = false
     @State private var more = false
+    private var visibleRows: [OperationRow] {
+        guard module.inventory else { return rows }
+        return rows.filter { !session.inventoryItemHidden("\(module.path)/\($0.id)", membership: membership) }
+    }
+    private var matchingRows: [OperationRow] {
+        visibleRows.filter { row in
+            (search.isEmpty || row.title.localizedCaseInsensitiveContains(search)) &&
+                (!projectWorkOrders || status.isEmpty || row.text("status") == status)
+        }
+    }
     var body: some View {
         List {
             WorkspaceHeader(title: module.title, subtitle: module.inventory ? "Inventory and pricing" : "Manage your company records", accent: WorkspaceDesign.accent(module.rawValue))
@@ -1839,17 +2415,36 @@ private struct OperationalBrowser: View {
             if module == .collections {
                 NavigationLink("AI collection assistant") { NativeAICollectionView(session: session, membership: membership) }
             }
+            if projectWorkOrders {
+                Picker("Status", selection: $status) {
+                    Text("All work orders").tag("")
+                    ForEach(["pending", "in-progress", "review", "revisions", "completed", "cancelled"], id: \.self) { value in
+                        Text(value.replacingOccurrences(of: "-", with: " ").capitalized).tag(value)
+                    }
+                }
+            }
             if loading { ProgressView("Loading…") }
             if let error { Text(error).foregroundStyle(.red); Button("Retry") { Task { await load() } } }
-            if rows.isEmpty && !loading && error == nil { Text(projectID == nil ? "No items in this company." : "No linked records.") }
+            if module.inventory {
+                let errors = session.inventoryDeleteErrors(module.path, membership: membership)
+                if !errors.isEmpty { Text(errors.joined(separator: "\n")).foregroundStyle(.red) }
+            }
+            if visibleRows.isEmpty && !loading && error == nil { Text(projectID == nil ? "No items in this company." : "No linked records.") }
             if more && !loading { Button("Load more") { Task { await load(reset:false) } } }
-            ForEach(rows.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }) { row in
+            if projectWorkOrders && !visibleRows.isEmpty && matchingRows.isEmpty && !loading && error == nil {
+                Text("No matching work orders.")
+            }
+            ForEach(matchingRows) { row in
                 NavigationLink {
                     OperationalDetail(session: session, membership: membership, module: module, id: row.id)
                 } label: {
-                    VStack(alignment: .leading) {
-                        Text(row.title)
-                        Text(row.text("status")).font(.caption).foregroundStyle(.secondary)
+                    if projectWorkOrders {
+                        ProjectWorkOrderRow(row: row)
+                    } else {
+                        VStack(alignment: .leading) {
+                            Text(row.title)
+                            Text(row.text("status")).font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -1891,6 +2486,10 @@ private struct OperationalBrowser: View {
     }
 }
 
+private extension Dictionary where Key == String, Value == Any {
+    var storeImportIdentity: String { self["itemId"] as? String ?? "" }
+}
+
 private struct OperationalEditor: View {
     @ObservedObject var session: Session
     let membership: String
@@ -1900,6 +2499,12 @@ private struct OperationalEditor: View {
     @State private var name = ""
     @State private var description = ""
     @State private var price = "0"
+    @State private var storeQuery = ""
+    @State private var storeResults: [[String: Any]]?
+    @State private var imported: [String: Any]?
+    @State private var storeLoading = false
+    @State private var storeURL: URL?
+    @State private var sku = ""
     @State private var vendor = ""
     @State private var quantity = "1"
     @State private var kind = "product"
@@ -1912,6 +2517,39 @@ private struct OperationalEditor: View {
     var body: some View {
         Form {
             if let error { Text(error).foregroundStyle(.red) }
+            if module == .products && row == nil {
+                Section("Add From Store") {
+                    TextField("Home Depot name, SKU, or link", text: $storeQuery)
+                    Button("Search Home Depot") { Task { await searchStore() } }
+                        .disabled(storeLoading || busy || storeQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if storeLoading { ProgressView("Searching Home Depot…") }
+                    if let storeURL { Link("Open in Home Depot", destination: storeURL) }
+                    if storeResults?.isEmpty == true { Text("No Home Depot products found.") }
+                    ForEach(storeResults ?? [], id: \.storeImportIdentity) { product in
+                        let title = product["name"] as? String ?? "Product"
+                        if let existing = product["existingProductId"] as? NSNumber {
+                            NavigationLink("\(title) (already in inventory)") {
+                                OperationalDetail(session: session, membership: membership, module: .products, id: existing.stringValue)
+                            }.disabled(busy)
+                        } else {
+                            Button(title) {
+                                imported = product
+                                name = product["name"] as? String ?? ""
+                                description = product["description"] as? String ?? ""
+                                sku = product["sku"] as? String ?? ""
+                                price = (product["price"] as? NSNumber)?.stringValue ?? ""
+                                storeResults = nil
+                            }.disabled(busy)
+                        }
+                    }
+                    if let imported {
+                        let details = ["brand", "internetNumber", "modelNumber"].compactMap { imported[$0] as? String }.filter { !$0.isEmpty }
+                        if !details.isEmpty { Text(details.joined(separator: " · ")) }
+                        TextField("Supplier SKU", text: $sku)
+                        if price.isEmpty { Text("Retail price unavailable.") }
+                    }
+                }
+            }
             if module == .purchasing {
                 TextField("Supplier", text: $vendor)
                 Picker("Inventory type", selection: $kind) { Text("Product").tag("product"); Text("Tool").tag("tool"); Text("Equipment").tag("equipment"); Text("Manual").tag("manual") }
@@ -1938,7 +2576,7 @@ private struct OperationalEditor: View {
             if module.inventory || (module == .purchasing && kind == "manual") {
                 TextField("Unit price", text: $price).keyboardType(.decimalPad)
             }
-            Button("Save") { Task { await save() } }.disabled(busy)
+            Button("Save") { Task { await save() } }.disabled(busy || storeLoading)
             if busy { ProgressView("Waiting for confirmation…") }
         }
         .workspaceSurface().navigationTitle(row == nil ? "Create \(module.title)" : "Edit \(module.title)")
@@ -1960,13 +2598,27 @@ private struct OperationalEditor: View {
             } catch { self.error = "Inventory could not be loaded. Retry selecting the inventory type." }
         }
     }
+    private func searchStore() async {
+        storeLoading = true; storeResults = nil; storeURL = nil; error = nil
+        defer { storeLoading = false }
+        let query = storeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let response = try await session.business { api, token in
+                try await api.operation("inventory/store-search", token: token, membership: membership, method: "POST", body: ["store": "home_depot", "query": query])
+            }
+            storeResults = (response as? [String: Any])?["results"] as? [[String: Any]] ?? []
+        } catch let failure as StoreLookupError {
+            error = failure.message
+            storeURL = failure.storeURL
+        } catch { self.error = (error as? APIError)?.message ?? "Home Depot search failed." }
+    }
     private func save() async {
         busy = true; error = nil; defer { busy = false }
         do {
             var body: [String: Any] = ["name": name, "description": description]
             if module == .collections { body["category"] = "General" }
             if module.inventory {
-                guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let money = Decimal(string: price), money >= 0 else { throw APIError.invalidDraft }
+                guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let money = Decimal(string: imported != nil && price.isEmpty ? "0" : price), money >= 0 else { throw APIError.invalidDraft }
                 for (level,id) in hierarchy { if let id = Int(id) { body[level+"Id"] = id } }
                 if module == .labor {
                     var rates = row?.value["flatRates"] as? [[String:Any]] ?? []
@@ -1974,7 +2626,21 @@ private struct OperationalEditor: View {
                     else { rates[0]["rate"] = NSDecimalNumber(decimal:money) }
                     body["flatRates"] = rates
                 }
-                if module == .products { body["unitPrice"] = NSDecimalNumber(decimal: money) }
+                if module == .products {
+                    body["unitPrice"] = NSDecimalNumber(decimal: money)
+                    if let imported {
+                        body["sku"] = sku
+                        body["storeSource"] = imported
+                        body["supplier"] = "Home Depot"
+                        body["imageUrl"] = imported["imageUrl"] as? String
+                        if !sku.isEmpty { body["skus"] = [["store": "Home Depot", "sku": sku]] }
+                        if !price.isEmpty {
+                            var entry: [String: Any] = ["store": "Home Depot", "price": NSDecimalNumber(decimal: money)]
+                            entry["lastUpdated"] = (imported["observedAt"] as? String).map { String($0.prefix(10)) }
+                            body["priceEntries"] = [entry]
+                        }
+                    }
+                }
                 if module == .equipment { body["minimumCustomerCharge"] = NSDecimalNumber(decimal: money); if row == nil { body["equipmentType"] = "owned"; body["status"] = "available" } }
                 if module == .tools { body["minimumCustomerCharge"] = NSDecimalNumber(decimal: money) }
             }
@@ -1998,11 +2664,61 @@ private struct OperationalEditor: View {
     }
 }
 
+@MainActor
+private final class ClockInLocation: NSObject, ObservableObject, @MainActor CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    private var completion: CheckedContinuation<CLLocationCoordinate2D?, Never>?
+
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+    }
+
+    func capture() async -> CLLocationCoordinate2D? {
+        guard completion == nil else { return nil }
+        return await withCheckedContinuation { continuation in
+            completion = continuation
+            switch manager.authorizationStatus {
+            case .notDetermined: manager.requestWhenInUseAuthorization()
+            case .authorizedAlways, .authorizedWhenInUse: manager.requestLocation()
+            default: finish(nil)
+            }
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(8))
+                self?.finish(nil)
+            }
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard completion != nil else { return }
+        switch manager.authorizationStatus {
+        case .authorizedAlways, .authorizedWhenInUse: manager.requestLocation()
+        case .denied, .restricted: finish(nil)
+        default: break
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        finish(locations.last?.coordinate)
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) { finish(nil) }
+
+    private func finish(_ point: CLLocationCoordinate2D?) {
+        completion?.resume(returning: point)
+        completion = nil
+    }
+}
+
 private struct OperationalDetail: View {
     @ObservedObject var session: Session
     let membership: String
     let module: OperationalModule
     let id: String
+    var readOnlyPurchase = false
+    @Environment(\.dismiss) private var dismiss
     @State private var row: OperationRow?
     @State private var busy = false
     @State private var error: String?
@@ -2039,15 +2755,17 @@ private struct OperationalDetail: View {
                     }
                 }
                 if module == .purchasing {
-                    if row.text("status") == "draft" { Button("Submit order") { Task { await action("submit", body: ["version":row.value["version"] ?? 0]) } } }
-                    if ["draft","ordered","partially_received"].contains(row.text("status")) { Button("Cancel order",role:.destructive) { Task { await action("cancel",body:["version":row.value["version"] ?? 0]) } } }
-                    TextField("Actual supplier", text: $supplier)
-                    TextField("Quantity received", text: $receiptQuantity).keyboardType(.decimalPad)
-                    TextField("Actual unit price", text: $receiptPrice).keyboardType(.decimalPad)
+                    if !readOnlyPurchase && row.text("status") == "draft" { Button("Submit order") { Task { await action("submit", body: ["version":row.value["version"] ?? 0]) } } }
+                    if !readOnlyPurchase && ["draft","ordered","partially_received"].contains(row.text("status")) { Button("Cancel order",role:.destructive) { Task { await action("cancel",body:["version":row.value["version"] ?? 0]) } } }
+                    if !readOnlyPurchase && ["ordered", "partially_received"].contains(row.text("status")) {
+                        TextField("Actual supplier", text: $supplier)
+                        TextField("Quantity received", text: $receiptQuantity).keyboardType(.decimalPad)
+                        TextField("Actual unit price", text: $receiptPrice).keyboardType(.decimalPad)
+                    }
                     ForEach(items(row,"lineItems")) { line in
                         Section(line.text("nameSnapshot").isEmpty ? line.title : line.text("nameSnapshot")) {
                             Text("Ordered \(line.text("quantity")); received \(line.text("quantityReceived"))")
-                            if ["ordered","partially_received"].contains(row.text("status")) {
+                            if !readOnlyPurchase && ["ordered","partially_received"].contains(row.text("status")) {
                                 Button("Receive this line") {
                                     guard let q = Double(receiptQuantity), q.isFinite, q > 0, let p = Double(receiptPrice), p.isFinite, p >= 0 else { error = "Enter valid receipt amounts."; return }
                                     Task { await action("receipts",body:["idempotencyKey":requestID,"supplier":supplier,"items":[["itemId":line.id,"quantityReceived":q,"actualUnitPrice":p]]]) }
@@ -2077,7 +2795,20 @@ private struct OperationalDetail: View {
                     }
                     if module == .assignedJobs {
                         ForEach(["clock-in","start-break","end-break","start-lunch","end-lunch","clock-out"],id:\.self) { command in
-                            Button(command.replacingOccurrences(of:"-",with:" ").capitalized) { Task { await action("attendance/\(command)") } }
+                            Button(command.replacingOccurrences(of:"-",with:" ").capitalized) {
+                                Task {
+                                    guard !busy else { return }
+                                    var body: [String: Any] = [:]
+                                    if command == "clock-in" {
+                                        busy = true
+                                        let locator = ClockInLocation()
+                                        if let point = await locator.capture() {
+                                            body["location"] = ["latitude": point.latitude, "longitude": point.longitude]
+                                        }
+                                    }
+                                    await action("attendance/\(command)", body: body)
+                                }
+                            }
                         }
                     }
                 }
@@ -2094,7 +2825,16 @@ private struct OperationalDetail: View {
                 }
             }
         }
-        .confirmationDialog("Delete this item?",isPresented:$confirmingDelete) { Button("Delete",role:.destructive) { Task { await action("",method:"DELETE") } } }
+        .confirmationDialog("Delete this item?", isPresented: $confirmingDelete) {
+            Button("Delete", role: .destructive) {
+                if module.inventory {
+                    session.deleteInventoryItem("\(module.path)/\(id)", membership: membership, name: row?.title ?? "this item")
+                    dismiss()
+                } else {
+                    Task { await action("", method: "DELETE") }
+                }
+            }
+        }
         .task { await load() }
     }
     @State private var confirmingDelete = false
@@ -2378,14 +3118,17 @@ private struct NativeAICollectionView: View {
     @State private var recommendedModels: [String: [[String: String]]] = [:]
     @State private var settings: [String:Any] = ["provider":"openai","modelId":"","customProviders":[],"customModels":[]]
     @State private var version = 0
+    @State private var settingsSaved = false
     @State private var ready = false
     @State private var settingsLoadError: String?
     @State private var canUseSessionSettings = false
     @State private var collection: [String:Any]?
     @State private var preview: [[String:Any]] = []
+    @State private var removed: [(index: Int, item: [String: Any], row: [String: Any])] = []
+    @State private var previewExpanded = true
     @State private var requestID = UUID().uuidString.lowercased()
     @State private var busy = false
-    @State private var appendUnconfirmed = false
+    @State private var saveUnconfirmed = false
     @State private var message: String?
     private let builtInProviders = ["openai", "anthropic", "google", "deepseek"]
     private var customProviders: [[String:Any]] { settings["customProviders"] as? [[String:Any]] ?? [] }
@@ -2404,6 +3147,10 @@ private struct NativeAICollectionView: View {
         let savedIDs = Set(savedModels.map(rawModel))
         return (recommendedModels[provider] ?? []).filter { !savedIDs.contains($0["modelId"] ?? "") } + savedModels
     }
+    private var editableModel: Binding<String> {
+        Binding(get: { model }, set: { model = $0; settingsSaved = false })
+    }
+
     var body: some View {
         Form {
             if let message { Text(message) }
@@ -2425,6 +3172,7 @@ private struct NativeAICollectionView: View {
                     }
                 }
                 if provider == "custom", !customEndpoint.isEmpty {
+                    Text("EzBoss forwards your temporary key, prompt, and relevant inventory to the provider.").font(.footnote)
                     Button("Remove Provider", role: .destructive, action: removeProvider)
                 }
                 if showAddProvider {
@@ -2435,7 +3183,7 @@ private struct NativeAICollectionView: View {
                     Button("Add Provider") { showAddProvider = true }
                 }
                 if !modelOptions.isEmpty {
-                    Picker("Models", selection: $model) {
+                    Picker("Models", selection: editableModel) {
                         if !modelOptions.contains(where: { rawModel($0) == model }) {
                             Text(model.isEmpty ? "Select a model" : model).tag(model)
                         }
@@ -2448,41 +3196,65 @@ private struct NativeAICollectionView: View {
                 if savedModels.contains(where: { rawModel($0) == model }) {
                     Button("Remove Model", role: .destructive, action: removeModel)
                 }
-                TextField("Model ID", text: $model).textInputAutocapitalization(.never).autocorrectionDisabled()
+                TextField("Model ID", text: editableModel).textInputAutocapitalization(.never).autocorrectionDisabled()
                 if showAddModel {
                     TextField("Model display name", text: $newModelName)
                     Button("Add Model", action: addModel).disabled(model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } else {
                     Button("Add Model") { showAddModel = true }
                 }
-                SecureField("Temporary provider key",text:$key).textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("Save Settings") { Task { await saveSettings() } }.disabled(!ready)
+                SecureField("Temporary provider key",text: Binding(get: { key }, set: { key = $0; settingsSaved = false })).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button(settingsSaved ? "Saved" : "Save Settings") { Task { await saveSettings() } }
+                    .disabled(!ready || settingsSaved)
             }.disabled((!ready && !canUseSessionSettings) || busy)
             if collectionID != nil { Text(collectionName).font(.headline) }
             TextField(collectionID == nil ? "Describe the collection you need" : "Describe what to add", text: $prompt, axis: .vertical)
-                .disabled(busy || appendUnconfirmed)
-            Button("Generate suggestions") { Task { await generate() } }.disabled(busy || appendUnconfirmed || (!ready && !canUseSessionSettings) || key.isEmpty || model.isEmpty || model.count > 200 || prompt.isEmpty)
+                .disabled(busy || saveUnconfirmed)
+            Button("Generate suggestions") { Task { await generate() } }.disabled(busy || saveUnconfirmed || (!ready && !canUseSessionSettings) || key.isEmpty || model.isEmpty || model.count > 200 || prompt.isEmpty)
             if busy { ProgressView("Waiting for confirmation…") }
             if collection != nil {
-                Section("Review collection") {
-                    if collectionID == nil {
-                        TextField("Name",text:Binding(get:{collection?["name"] as? String ?? ""},set:{collection?["name"] = $0}))
-                        TextField("Description",text:Binding(get:{collection?["description"] as? String ?? ""},set:{collection?["description"] = $0}),axis:.vertical)
-                    }
-                    if collectionID != nil && preview.isEmpty { Text("No new inventory items to add. Try a different prompt.") }
-                    ForEach(preview.indices, id: \.self) { index in
-                        HStack {
-                            Text("\(preview[index]["name"] as? String ?? "Inventory") × \(String(describing: preview[index]["quantity"] ?? 0))")
-                            if collectionID != nil {
-                                Spacer()
-                                Button("Remove", role: .destructive) { removeSuggestion(at: index) }
-                                    .buttonStyle(.borderless).disabled(busy || appendUnconfirmed)
+                Section {
+                    DisclosureGroup(isExpanded: $previewExpanded) {
+                        if collectionID == nil {
+                            TextField("Name", text: Binding(get: { collection?["name"] as? String ?? "" }, set: { collection?["name"] = $0 })).disabled(busy || saveUnconfirmed)
+                            TextField("Description", text: Binding(get: { collection?["description"] as? String ?? "" }, set: { collection?["description"] = $0 }), axis: .vertical)
+                                .disabled(busy || saveUnconfirmed)
+                        }
+                        if preview.isEmpty {
+                            Text(collectionID == nil ? "No matching inventory items were selected." : "No new inventory items to add. Try a different prompt.")
+                        }
+                        ForEach(["Products", "Labor", "Tools", "Equipment"], id: \.self) { label in
+                            let indices = preview.indices.filter { preview[$0]["contentType"] as? String == label.lowercased() }
+                            if !indices.isEmpty {
+                                Text("\(label) (\(indices.count))").font(.caption).foregroundStyle(.secondary)
+                                ForEach(indices, id: \.self) { index in
+                                    HStack {
+                                        Text("\(preview[index]["name"] as? String ?? "Inventory") × \(String(describing: preview[index]["quantity"] ?? 0))")
+                                        Spacer()
+                                        Button("Remove", role: .destructive) { removeSuggestion(at: index) }
+                                            .buttonStyle(.borderless).disabled(busy || saveUnconfirmed)
+                                    }
+                                }
                             }
                         }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("Collection Preview").font(.caption)
+                                Text(collectionID == nil ? collection?["name"] as? String ?? "" : collectionName).font(.headline)
+                            }
+                            Spacer()
+                            Text("\(preview.count) \(preview.count == 1 ? "item" : "items")").font(.caption).foregroundStyle(.secondary)
+                        }
                     }
-                    Button(appendUnconfirmed ? "Retry adding items" : collectionID == nil ? "Save reviewed collection" : "Add to Collection") {
+                    if !removed.isEmpty {
+                        Button("Undo removal", action: undoRemoval).disabled(busy || saveUnconfirmed)
+                    }
+                    Button(collectionID == nil
+                           ? (saveUnconfirmed ? "Retry saving collection" : "Save reviewed collection")
+                           : (saveUnconfirmed ? "Retry adding items" : "Add to Collection")) {
                         Task { await save() }
-                    }.disabled(busy || (collectionID != nil && preview.isEmpty))
+                    }.disabled(busy || (collectionID != nil ? preview.isEmpty : (collection?["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
             }
         }.workspaceSurface().navigationTitle(collectionID == nil ? "AI collections" : "Add items with AI")
@@ -2539,6 +3311,7 @@ private struct NativeAICollectionView: View {
             selections[providerID] = model.isEmpty ? "" : providerID + ":" + model
             settings["modelIdsByProvider"] = selections
         }
+        settingsSaved = false
         provider = id.hasPrefix("custom:") ? "custom" : id
         customID = provider == "custom" ? String(id.dropFirst(7)) : ""
         model = stripModelPrefix(modelID ?? selections[id] ?? recommendedModels[provider]?.first?["modelId"] ?? "")
@@ -2552,8 +3325,8 @@ private struct NativeAICollectionView: View {
         let endpoint = newProviderEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.count <= 200, endpoint.count <= 2000, customProviders.count < 50,
               let url = URLComponents(string: endpoint), url.scheme == "https", let host = url.host, !host.isEmpty,
-              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else {
-            message = "Enter a provider name and an HTTPS URL without credentials, a query, or a fragment."
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443, url.query == nil, url.fragment == nil else {
+            message = "Enter a provider name and an HTTPS URL on port 443 without credentials, a query, or a fragment."
             return
         }
         let id = UUID().uuidString.lowercased()
@@ -2574,6 +3347,7 @@ private struct NativeAICollectionView: View {
     }
 
     private func removeModel() {
+        settingsSaved = false
         let removed = model
         settings["customModels"] = customModels.filter { entry in
             !savedModels.contains { $0["id"] as? String == entry["id"] as? String && rawModel($0) == removed }
@@ -2592,6 +3366,7 @@ private struct NativeAICollectionView: View {
         var entry: [String:Any] = ["id": providerID + ":" + raw, "modelId": raw, "name": name.isEmpty ? raw : name,
                                   "provider": provider, "contextWindow": 0, "source": "manual"]
         if provider == "custom" { entry["customProviderId"] = customID }
+        settingsSaved = false
         settings["customModels"] = customModels + [entry]
         model = raw; newModelName = ""; showAddModel = false
         message = nil
@@ -2618,37 +3393,35 @@ private struct NativeAICollectionView: View {
             version = nextVersion
             settings = updated
             model = raw
+            settingsSaved = true
             message = "AI settings saved."
         } catch { message = "Settings could not be saved. Reopen AI collections if they changed elsewhere." }
     }
     private func removeSuggestion(at index: Int) {
         guard var items = collection?["items"] as? [[String: Any]], items.indices.contains(index) else { return }
-        items.remove(at: index)
+        removed.append((index, items.remove(at: index), preview.remove(at: index)))
         collection?["items"] = items
-        preview.remove(at: index)
         requestID = UUID().uuidString.lowercased()
+    }
+
+    private func undoRemoval() {
+        guard var items = collection?["items"] as? [[String: Any]], let last = removed.popLast() else { return }
+        items.insert(last.item, at: last.index)
+        preview.insert(last.row, at: last.index)
+        collection?["items"] = items
     }
 
     private func generate() async {
         busy = true; message = nil; defer { busy = false }
         do {
-            let result: Any
-            if provider == "custom" {
-                let query = collectionID.map { "?collectionId=\($0)" } ?? ""
-                let context = try await session.business { api, token in
-                    try await api.operation("native-collection-ai/inventory" + query, token: token, membership: membership)
-                }
-                guard let inventory=context as? [String:Any] else { throw APIError.invalidResponse }
-                result = try await session.business { api,_ in try await api.customCollection(endpoint:customEndpoint,providerKey:key,model:model,prompt:prompt,inventory:inventory) }
-            } else {
-                var body: [String: Any] = ["provider": provider, "model": model, "prompt": prompt]
-                if let collectionID { body["collectionId"] = collectionID }
-                result = try await session.business { api, token in
-                    try await api.operation("native-collection-ai/generate", token: token, membership: membership, method: "POST", body: body, providerKey: key)
-                }
+            var body: [String: Any] = ["provider": provider, "model": model, "prompt": prompt]
+            if provider == "custom" { body["baseUrl"] = customEndpoint }
+            if let collectionID { body["collectionId"] = collectionID }
+            let result = try await session.business { api, token in
+                try await api.operation("native-collection-ai/generate", token: token, membership: membership, method: "POST", body: body, providerKey: key)
             }
             guard let object = result as? [String:Any],let proposal = object["collection"] as? [String:Any],let rows = object["preview"] as? [[String:Any]] else { throw APIError.invalidResponse }
-            collection = proposal; preview = rows; requestID = UUID().uuidString.lowercased()
+            collection = proposal; preview = rows; removed = []; previewExpanded = true; requestID = UUID().uuidString.lowercased()
         } catch { message = "Generation did not complete. Your prompt and previous review are preserved. Check provider/model and retry." }
     }
     private func save() async {
@@ -2656,7 +3429,7 @@ private struct NativeAICollectionView: View {
         busy = true; defer { busy = false }
         if let collectionID {
             guard let items = collection["items"] as? [[String: Any]], !items.isEmpty else { return }
-            appendUnconfirmed = true
+            saveUnconfirmed = true
             do {
                 _ = try await session.business { api, token in
                     try await api.operation("native-collection-ai/append", token: token, membership: membership, method: "POST",
@@ -2664,16 +3437,17 @@ private struct NativeAICollectionView: View {
                 }
                 dismiss()
             } catch APIError.conflict {
-                appendUnconfirmed = false
+                saveUnconfirmed = false
                 message = "The additions could not be saved. Generate fresh suggestions and try again."
             } catch {
                 message = "Save was not confirmed. Retry adding the same items."
             }
             return
         }
+        saveUnconfirmed = true
         do {
             _ = try await session.business { api,token in try await api.operation("native-collection-ai/save",token:token,membership:membership,method:"POST",body:["requestId":requestID,"collection":collection]) }
-            self.collection = nil; preview = []; message = "Collection saved. Open Collections to edit quantities or import it into a draft."
+            self.collection = nil; preview = []; removed = []; saveUnconfirmed = false; message = "Collection saved. Open Collections to edit quantities or import it into a draft."
         } catch { message = "Save was not confirmed. Your review is preserved; retry uses the same save request." }
     }
 }
@@ -2823,6 +3597,13 @@ private struct NativeBusinessRecords: View {
     var canDeleteProjectDocuments = false
     var initialProjectID: String? = nil
     @Environment(\.dismiss) private var dismiss
+    @State private var creationStep = 0
+    @State private var estimateSearch = ""
+    @State private var estimateOptions: [OperationRow] = []
+    @State private var workerOptions: [OperationRow] = []
+    @State private var selectedEstimates: [String] = []
+    @State private var selectedWorkers: Set<String> = []
+    @State private var additionalLocations: [[String: String]] = []
     @State private var creationRequestID = UUID()
     @State private var showArchived = false
     @State private var appliedArchive = false
@@ -2849,10 +3630,155 @@ private struct NativeBusinessRecords: View {
     private var financeKeys: [String] { ["date","estimate","poNumber","invoice","invoiceValue","payment","paymentMethod","paymentDate","serviceAddress","jobCompletionDate","completedFor","agent"] }
     private var fields: [String] { project ? projectKeys + addressKeys + ["completionPercentage", "tags"] : financeKeys }
 
-    private func editorField(_ key: String) -> some View {
+    private func editorField(_ key: String, label customLabel: String? = nil) -> some View {
         let label = key == "tags" ? "Tags (one per line)" : key.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression).capitalized
-        return TextField(label, text: Binding(get: { values[key, default: ""] }, set: { values[key] = $0 }),
-                         axis: key == "tags" ? .vertical : .horizontal).disabled(busy)
+        return TextField(customLabel ?? label, text: Binding(get: { values[key, default: ""] }, set: { values[key] = $0 }),
+                         axis: ["tags", "description"].contains(key) ? .vertical : .horizontal).disabled(busy)
+    }
+
+    private var estimateClientID: String? {
+        estimateOptions.first { $0.id == selectedEstimates.first }?.text("clientId")
+    }
+
+    private var locationLabels: [String: String] {
+        ["address": "Street address", "address2": "Apt or suite (optional)", "city": "City", "state": "State", "zipCode": "ZIP code"]
+    }
+
+    private func showLocations(skipEstimates: Bool) {
+        error = nil
+        if skipEstimates { selectedEstimates = [] }
+        if let id = estimateClientID, clientID != id {
+            selectClient(id, forNewProject: true)
+            if let estimate = estimateOptions.first(where: { $0.id == selectedEstimates.first }),
+               let location = estimate.value["location"] as? [String: Any],
+               let street = location["address"] as? String, !street.isEmpty {
+                for key in addressKeys { values[key] = location[key] as? String ?? "" }
+            }
+        }
+        creationStep = 1
+    }
+
+    private var projectDateFormatter: DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }
+
+    @ViewBuilder private func projectDateField(_ key: String, label: String) -> some View {
+        let formatter = projectDateFormatter
+        if let date = formatter.date(from: values[key, default: ""]) {
+            DatePicker(label, selection: Binding(
+                get: { formatter.date(from: values[key, default: ""]) ?? date },
+                set: { values[key] = formatter.string(from: $0) }
+            ), displayedComponents: .date)
+        } else {
+            Button("Set \(label.lowercased())") {
+                let defaultDate = key == "estimatedEndDate" ? formatter.date(from: values["startDate", default: ""]) ?? .now : .now
+                values[key] = formatter.string(from: defaultDate)
+            }
+        }
+    }
+
+    @ViewBuilder private func newProjectSteps(_ row: OperationRow) -> some View {
+        Text("Step \(creationStep + 1) of 3").foregroundStyle(.secondary)
+        switch creationStep {
+        case 0:
+            Section("Add existing estimates") {
+                TextField("Search estimates", text: $estimateSearch)
+                Text("\(selectedEstimates.count) selected · Select estimates for the same client.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                let search = estimateSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+                let matches = estimateOptions.filter {
+                    search.isEmpty || "\($0.text("estimateNumber")) \($0.text("clientName"))".localizedCaseInsensitiveContains(search)
+                }
+                if matches.isEmpty { Text(search.isEmpty ? "No available estimates." : "No matching estimates.") }
+                ForEach(matches) { estimate in
+                    let checked = selectedEstimates.contains(estimate.id)
+                    Button {
+                        if checked { selectedEstimates.removeAll { $0 == estimate.id } }
+                        else { selectedEstimates.append(estimate.id) }
+                    } label: {
+                        Label("\(estimate.text("estimateNumber")) · \(estimate.text("clientName"))",
+                              systemImage: checked ? "checkmark.square.fill" : "square")
+                    }
+                    .accessibilityAddTraits(checked ? .isSelected : [])
+                    .disabled(estimateClientID.map { $0 != estimate.text("clientId") } ?? false)
+                }
+                Button("Refresh estimates") { Task { await loadCreationOptions() } }
+                Button("No existing estimates") { showLocations(skipEstimates: true) }
+                Button("Continue") { showLocations(skipEstimates: false) }
+                    .disabled(selectedEstimates.isEmpty)
+                Button("Cancel") { selected = nil; error = nil }
+            }
+        case 1:
+            Section("Add workers and locations") {
+                Text("Who's working and where?").foregroundStyle(.secondary)
+                Text("Workers (optional)").font(.headline)
+                if workerOptions.isEmpty { Text("No active workers available.") }
+                ForEach(workerOptions) { worker in
+                    Toggle(worker.title, isOn: Binding(
+                        get: { selectedWorkers.contains(worker.id) },
+                        set: { checked in
+                            if checked { selectedWorkers.insert(worker.id) }
+                            else { selectedWorkers.remove(worker.id) }
+                        }
+                    ))
+                }
+                Picker("Client", selection: Binding(get: { clientID }, set: { selectClient($0, forNewProject: true) })) {
+                    Text("Select a client").tag("")
+                    ForEach(clients) { Text($0.title).tag($0.id) }
+                }.disabled(estimateClientID != nil)
+            }
+            Section("Primary location") {
+                ForEach(addressKeys, id: \.self) { key in
+                    TextField(locationLabels[key] ?? key, text: Binding(
+                        get: { values[key, default: ""] }, set: { values[key] = $0 }
+                    ))
+                }
+            }
+            ForEach(additionalLocations.indices, id: \.self) { index in
+                Section("Additional location \(index + 1)") {
+                    ForEach(addressKeys, id: \.self) { key in
+                        TextField(locationLabels[key] ?? key, text: Binding(
+                            get: { additionalLocations.indices.contains(index) ? additionalLocations[index][key, default: ""] : "" },
+                            set: { if additionalLocations.indices.contains(index) { additionalLocations[index][key] = $0 } }
+                        ))
+                    }
+                    Button("Remove location", role: .destructive) { additionalLocations.remove(at: index) }
+                }
+            }
+            Section {
+                Button("Add another location") { additionalLocations.append([:]) }
+                    .disabled(additionalLocations.count >= 25)
+                Button("Back") { error = nil; creationStep = 0 }
+                Button("Continue") {
+                    let required = addressKeys.filter { $0 != "address2" }
+                    guard !clientID.isEmpty, ([values] + additionalLocations).allSatisfy({ location in
+                        required.allSatisfy { !location[$0, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    }) else {
+                        error = "Select a client and complete each location."
+                        return
+                    }
+                    error = nil
+                    creationStep = 2
+                }
+            }
+        default:
+            Section("Project details") {
+                editorField("name", label: "Project name")
+                projectDateField("startDate", label: "Start date")
+                projectDateField("estimatedEndDate", label: "Estimated end date")
+                editorField("budget", label: "Budget (optional)").keyboardType(.decimalPad)
+                editorField("description", label: "Description (optional)")
+            }
+            Section {
+                Button("Back") { error = nil; creationStep = 1 }
+                Button("Create project") { Task { await save(row) } }
+                    .buttonStyle(.borderedProminent).tint(WorkspaceDesign.primary)
+            }
+        }
     }
 
     var body: some View {
@@ -2861,7 +3787,7 @@ private struct NativeBusinessRecords: View {
                 Text(row.id.isEmpty ? "Create New Project" : "Edit Project")
                     .font(.title2.bold())
                     .accessibilityAddTraits(.isHeader)
-            } else {
+            } else if detailID == nil {
                 WorkspaceHeader(title: project ? "Projects" : "Finances", subtitle: project ? "Projects, clients and progress" : "Records and linked payment summaries")
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
             }
@@ -2869,7 +3795,9 @@ private struct NativeBusinessRecords: View {
             if let error { Text(error).foregroundStyle(.red) }
             if let message { Text(message) }
             if let row = selected {
-                if project {
+                if project && row.id.isEmpty {
+                    newProjectSteps(row).disabled(busy)
+                } else if project {
                     Section("General") {
                         editorField("name")
                         editorField("projectType")
@@ -2909,15 +3837,13 @@ private struct NativeBusinessRecords: View {
                 }
                 if let detail {
                     let archived = !detail.text("archivedAt").isEmpty
+                    WorkspaceHeader(
+                        title: detail.title,
+                        subtitle: [detail.text("projectNumber"), detail.text("clientName")]
+                            .filter { !$0.isEmpty }.joined(separator: " · ")
+                    )
+                    .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
                     Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label(detail.title, systemImage: "list.clipboard")
-                                .font(.title2.weight(.semibold))
-                                .foregroundStyle(WorkspaceDesign.primary)
-                                .accessibilityAddTraits(.isHeader)
-                            Text([detail.text("projectNumber"), detail.text("clientName")].filter { !$0.isEmpty }.joined(separator: " · "))
-                                .foregroundStyle(.secondary)
-                        }
                         if canWriteProjects && !archived {
                             Button("Edit") { Task { await openEditor(detail) } }.disabled(busy)
                         }
@@ -2947,8 +3873,14 @@ private struct NativeBusinessRecords: View {
                                 NavigationLink("Work orders") {
                                     OperationalBrowser(session: session, membership: membership, module: .workOrders, projectID: id)
                                 }
-                                NavigationLink("Purchase orders") {
-                                    OperationalBrowser(session: session, membership: membership, module: .purchasing, projectID: id)
+                                NavigationLink("Team") {
+                                    ProjectTeam(session: session, membership: membership, projectID: id, canAdd: canWriteProjects && !archived)
+                                }
+                                NavigationLink("Inventory & Purchasing") {
+                                    ProjectInventoryPurchasing(session: session, membership: membership, projectID: id, archived: archived)
+                                }
+                                NavigationLink("Shipping & Receiving") {
+                                    ProjectInventoryPurchasing(session: session, membership: membership, projectID: id, archived: archived, tab: .shipping)
                                 }
                                 NavigationLink("Punch-list") {
                                     ProjectUpdateNotes(session: session, membership: membership,
@@ -2985,7 +3917,16 @@ private struct NativeBusinessRecords: View {
                             LabeledContent("Spent", value: cost.formatted(.currency(code: "USD")))
                         }
                         if let address = detail.value["serviceAddress"] as? [String: Any] {
-                            LabeledContent("Site", value: addressKeys.map { OperationRow(value: address).text($0) }.filter { !$0.isEmpty }.joined(separator: ", "))
+                            LabeledContent("Primary location", value: addressKeys.map { OperationRow(value: address).text($0) }.filter { !$0.isEmpty }.joined(separator: ", "))
+                        }
+                        if let sites = detail.value["additionalLocations"] as? [[String: Any]] {
+                            ForEach(sites.indices, id: \.self) { index in
+                                let site = OperationRow(value: sites[index])
+                                LabeledContent("Additional location \(index + 1)", value: addressKeys.map { site.text($0) }.filter { !$0.isEmpty }.joined(separator: ", "))
+                            }
+                        }
+                        if let workers = detail.value["workers"] as? [[String: Any]], !workers.isEmpty {
+                            LabeledContent("Workers", value: workers.compactMap { $0["name"] as? String }.joined(separator: ", "))
                         }
                         if !detail.text("description").isEmpty { Text(detail.text("description")) }
                         if !detail.text("notes").isEmpty { Text(detail.text("notes")) }
@@ -3011,7 +3952,7 @@ private struct NativeBusinessRecords: View {
                 }
                 Button("Refresh / retry") { Task { await load() } }.disabled(busy)
                 if canWriteProjects {
-                    Button("Create project") { Task { await openEditor(OperationRow(value: [:])) } }.disabled(busy)
+                    Button("Create project") { Task { await startCreation() } }.disabled(busy)
                 }
                 ForEach(rows) { row in
                     Button { Task { await openDetail(row.id) } } label: {
@@ -3054,6 +3995,10 @@ private struct NativeBusinessRecords: View {
         clientID = id
         guard forNewProject else { return }
         let client = clients.first { $0.id == id }
+        if let location = client?.value["location"] as? [String: Any] {
+            for key in addressKeys { values[key] = location[key] as? String ?? "" }
+            return
+        }
         let prefix = (client?.value["billingEqualToService"] as? Bool == false) ? "service" : "billing"
         let clientKeys = ["Address", "Address2", "City", "State", "ZipCode"]
         for (field, suffix) in zip(addressKeys, clientKeys) { values[field] = client?.text(prefix + suffix) ?? "" }
@@ -3122,6 +4067,42 @@ private struct NativeBusinessRecords: View {
         }
     }
 
+    private func startCreation() async {
+        creationStep = 0
+        estimateSearch = ""
+        estimateOptions = []
+        workerOptions = []
+        selectedEstimates = []
+        selectedWorkers = []
+        additionalLocations = []
+        if await loadCreationOptions() { edit(OperationRow(value: [:])) }
+    }
+
+    @discardableResult
+    private func loadCreationOptions() async -> Bool {
+        busy = true; error = nil
+        defer { busy = false }
+        do {
+            let result = try await session.business { api, token in
+                try await api.operation("projects/creation-options", token: token, membership: membership)
+            }
+            guard let options = result as? [String: [[String: Any]]],
+                  let clientRows = options["clients"], let workers = options["workers"], let estimates = options["estimates"]
+            else { throw APIError.invalidResponse }
+            clients = clientRows.map { OperationRow(value: $0) }
+            workerOptions = workers.map { OperationRow(value: $0) }
+            estimateOptions = estimates.map { OperationRow(value: $0) }
+            selectedEstimates = selectedEstimates.filter { id in estimateOptions.contains { $0.id == id } }
+            selectedWorkers.formIntersection(workerOptions.map(\.id))
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            self.error = (error as? APIError)?.message ?? "Unable to load project options. Retry."
+            return false
+        }
+    }
+
     private func openEditor(_ row: OperationRow) async {
         busy = true; error = nil
         defer { busy = false }
@@ -3185,17 +4166,42 @@ private struct NativeBusinessRecords: View {
                     body["tags"] = tagText.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 }
                 if !row.id.isEmpty { body["version"]=row.value["version"];target += "/"+row.id;method="PATCH" }
-                else { body["creationRequestId"] = creationRequestID.uuidString.lowercased() }
+                else {
+                    let budgetText = values["budget", default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let budget = budgetText.isEmpty ? 0 : Double(budgetText.replacingOccurrences(of: Locale.current.decimalSeparator ?? ".", with: "."))
+                    guard let budget, budget.isFinite, budget >= 0 else {
+                        error = "Enter a valid budget."
+                        busy = false
+                        return
+                    }
+                    let start = values["startDate", default: ""]
+                    let end = values["estimatedEndDate", default: ""]
+                    guard !values["name", default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          !start.isEmpty, !end.isEmpty, end >= start else {
+                        error = "Enter a project name and valid dates with the end on or after the start."
+                        busy = false
+                        return
+                    }
+                    body["creationRequestId"] = creationRequestID.uuidString.lowercased()
+                    body["linkEstimateIds"] = selectedEstimates
+                    body["assignedEmployees"] = selectedWorkers.sorted()
+                    body["additionalLocations"] = additionalLocations
+                    body["originalBudget"] = budget
+                    body["currentBudget"] = budget
+                }
             } else {
                 let data=Dictionary(uniqueKeysWithValues:financeKeys.map{($0,values[$0,default:""])})
                 if let version=row.value["version"] {body=["version":version,"data":data];target += "/"+row.id;method="PUT"}
                 else {body=["records":[["id":row.id,"data":data]]]}
             }
-            _=try await session.business {api,token in try await api.operation(target,token:token,membership:membership,method:method,body:body)}
+            let result = try await session.business {api,token in try await api.operation(target,token:token,membership:membership,method:method,body:body)}
             message = "Saved"
             if project && row.id.isEmpty {
                 appliedArchive = false; showArchived = false
-                await load(page: 1)
+                page = 1
+                selected = nil
+                if let id = (result as? [String: Any])?["id"] as? String { await openDetail(id) }
+                else { await load(page: 1) }
             } else { await load() }
         } catch { self.error=(error as? APIError)?.message ?? "Save was not confirmed. Reload before retrying." }
         busy=false

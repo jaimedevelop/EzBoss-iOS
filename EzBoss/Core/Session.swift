@@ -136,6 +136,69 @@ final class Session: ObservableObject {
     // Results belong to the authenticated generation that started them. Revalidation,
     // logout and account switching cannot deliver an old response into a new shell.
     private var resourceGeneration = UUID()
+    private struct InventoryDeleteKey: Hashable {
+        let account: Int
+        let membership: String
+        let path: String
+    }
+    private enum InventoryDeleteState {
+        case hidden
+        case failed(String)
+    }
+    @Published private var inventoryDeletes: [InventoryDeleteKey: InventoryDeleteState] = [:]
+
+    private func inventoryDeleteKey(_ path: String, membership: String) -> InventoryDeleteKey? {
+        guard case let .authenticated(identity) = state else { return nil }
+        return InventoryDeleteKey(account: identity.id, membership: membership, path: path)
+    }
+
+    func inventoryItemHidden(_ path: String, membership: String) -> Bool {
+        guard let key = inventoryDeleteKey(path, membership: membership) else { return false }
+        if case .hidden? = inventoryDeletes[key] { return true }
+        return false
+    }
+
+    func inventoryDeleteErrors(_ path: String, membership: String) -> [String] {
+        guard let scope = inventoryDeleteKey(path, membership: membership) else { return [] }
+        return inventoryDeletes.compactMap { key, result in
+            guard key.account == scope.account, key.membership == membership,
+                  key.path.hasPrefix(path + "/"), case let .failed(message) = result else { return nil }
+            return message
+        }.sorted()
+    }
+
+    func deleteInventoryItem(_ path: String, membership: String, name: String) {
+        guard let key = inventoryDeleteKey(path, membership: membership),
+              !inventoryItemHidden(path, membership: membership) else { return }
+        inventoryDeletes[key] = .hidden
+        Task {
+            for attempt in 0...3 {
+                guard inventoryDeleteKey(path, membership: membership) == key else {
+                    inventoryDeletes.removeValue(forKey: key)
+                    return
+                }
+                do {
+                    _ = try await business { api, token in
+                        try await api.operation(path, token: token, membership: membership, method: "DELETE")
+                    }
+                    return
+                } catch APIError.missingResource {
+                    return
+                } catch {
+                    let retryable = (error as? APIError) == .unavailable || error is URLError || error is CancellationError
+                    if !retryable || attempt == 3 {
+                        let detail = (error as? APIError) == .conflict
+                            ? "The item is linked to records that require it."
+                            : (error as? APIError)?.message ?? "Please try again."
+                        inventoryDeletes[key] = .failed("Could not delete \(name). \(detail)")
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 500_000_000 << attempt)
+                }
+            }
+        }
+    }
+
     func business<T>(_ operation: (APIClient, String) async throws -> T) async throws -> T {
         guard case .authenticated = state, let manager, let api else { throw APIError.expiredSession }
         guard !busy && !authenticationUnavailable else { throw APIError.unavailable }

@@ -44,6 +44,7 @@
 </dict>
 	<key>UILaunchScreen</key>
 	<dict/>
+<key>NSLocationWhenInUseUsageDescription</key><string>Share your location when clocking in to a work order.</string>
 <key>NSCameraUsageDescription</key><string>Take private photos for your assigned work-order tasks.</string>
 </dict>
 </plist>

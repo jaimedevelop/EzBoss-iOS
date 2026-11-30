@@ -384,6 +384,20 @@ struct DocumentHistory: Decodable, Equatable {
     let date: String
     let changes: String
     let modifiedByName: String?
+    let details: Details?
+
+    struct Details: Decodable, Equatable {
+        let historyChanges: [Change]?
+    }
+
+    struct Change: Decodable, Equatable {
+        let kind: String
+        let label: String
+        let quantity: Double?
+        let unitPrice: Double?
+        let total: Double?
+        let notes: String?
+    }
 }
 extension APIClient {
     func documentAction(accessToken: String, membership: String, id: Int, action: String, body: [String: Any] = [:]) async throws -> [String: Any] {
@@ -405,12 +419,29 @@ struct OperationRow: Identifiable {
     var title: String { value["name"] as? String ?? value["woNumber"] as? String ?? value["poNumber"] as? String ?? id }
     func text(_ key: String) -> String { value[key].map { $0 is NSNull ? "" : String(describing: $0) } ?? "" }
 }
+struct StoreLookupError: Error {
+    let message: String
+    let storeURL: URL?
+}
 extension APIClient {
     func operation(_ path: String, token: String, membership: String, method: String = "GET", body: [String: Any]? = nil, providerKey: String? = nil) async throws -> Any {
         let target = URLComponents(string:path)
         let (data, status) = try await resource(target?.path ?? path, token: token, membership: membership, query: target?.queryItems ?? [], method: method, body: try body.map { try JSONSerialization.data(withJSONObject: $0) }, providerKey: providerKey)
+        if path == "inventory/store-search", (400..<600).contains(status), status != 401, status != 403,
+           let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let message = body["error"] as? String {
+            let url = (body["storeUrl"] as? String).flatMap { URL(string: $0) }
+            throw StoreLookupError(message: message, storeURL: url?.scheme == "https" && url?.host == "www.homedepot.com" ? url : nil)
+        }
+        if method == "POST", path.hasPrefix("projects/"), path.hasSuffix("/team"),
+           [400, 404, 409].contains(status),
+           let details = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let message = details["error"] as? String {
+            throw NSError(domain: "EzBoss.ProjectTeam", code: status, userInfo: [NSLocalizedDescriptionKey: message])
+        }
         if status == 400 || status == 415 || status == 422 { throw APIError.actionFailed }
         if status == 409 { throw APIError.conflict }
+        if method == "DELETE", path.hasPrefix("inventory/"), status == 408 || status == 429 { throw APIError.unavailable }
         if status != 201 && status != 204 { try checkResourceStatus(status) }
         if status == 204 { return [:] as [String: Any] }
         return try JSONSerialization.jsonObject(with: data)
