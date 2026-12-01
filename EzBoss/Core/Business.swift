@@ -118,12 +118,13 @@ extension APIClient {
         try checkResourceStatus(status)
         return try JSONDecoder().decode(CompanyAccount.self, from: data)
     }
-    func documents(accessToken: String, membership: String, search: String, kind: String?, offset: Int, dashboard: Bool = false, projectID: String? = nil) async throws -> [Document] {
+    func documents(accessToken: String, membership: String, search: String, kind: String?, offset: Int, dashboard: Bool = false, projectID: String? = nil, availableForProject: String? = nil) async throws -> [Document] {
         var query = [URLQueryItem(name: "limit", value: dashboard ? "5" : "25"), URLQueryItem(name: "offset", value: String(offset))]
-        if dashboard { query.append(URLQueryItem(name: "summary", value: "true")) }
+        if dashboard || availableForProject != nil { query.append(URLQueryItem(name: "summary", value: "true")) }
         if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { query.append(URLQueryItem(name: "customerName", value: search.trimmingCharacters(in: .whitespacesAndNewlines))) }
         if let kind { query.append(URLQueryItem(name: "estimateState", value: kind)) }
         if let projectID { query.append(URLQueryItem(name: "projectId", value: projectID)) }
+        if let availableForProject { query.append(URLQueryItem(name: "availableForProject", value: availableForProject)) }
         let (data, status) = try await resource("estimates", token: accessToken, membership: membership, query: query)
         try checkResourceStatus(status)
         return try JSONDecoder().decode([Document].self, from: data)
@@ -433,11 +434,11 @@ extension APIClient {
             let url = (body["storeUrl"] as? String).flatMap { URL(string: $0) }
             throw StoreLookupError(message: message, storeURL: url?.scheme == "https" && url?.host == "www.homedepot.com" ? url : nil)
         }
-        if method == "POST", path.hasPrefix("projects/"), path.hasSuffix("/team"),
+        if method == "POST", path.hasPrefix("projects/"), (path.hasSuffix("/team") || path.hasSuffix("/inventory/assignments")),
            [400, 404, 409].contains(status),
            let details = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
            let message = details["error"] as? String {
-            throw NSError(domain: "EzBoss.ProjectTeam", code: status, userInfo: [NSLocalizedDescriptionKey: message])
+            throw NSError(domain: "EzBoss.ProjectOperation", code: status, userInfo: [NSLocalizedDescriptionKey: message])
         }
         if status == 400 || status == 415 || status == 422 { throw APIError.actionFailed }
         if status == 409 { throw APIError.conflict }

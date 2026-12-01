@@ -792,18 +792,29 @@ private struct ProjectInventoryPurchasing: View {
     @State private var rows: [OperationRow]?
     @State private var more = false
     @State private var canAssign = false
+    @State private var canImport = false
     @State private var canOrder = false
     @State private var canManage = false
     @State private var canChangeStatus = false
     @State private var error: String?
     @State private var editor: ProjectInventoryEditor.Entry?
 
+    @State private var addingItems = false
+    @State private var importingCollection = false
+    @State private var showCatalog = false
+    @State private var draftID: String?
+    @State private var orderBusy = false
+    @State private var orderError: String?
+    @State private var toast: String?
+    @State private var toastTask: Task<Void, Never>?
+    @State private var pendingRequests: [String: String] = [:]
+
     private var projectPath: String { "projects/\(projectID)" }
     private var requestPath: String {
         var url = URLComponents()
         if tab == .inventory {
             url.path = "\(projectPath)/inventory"
-            url.queryItems = [.init(name: "search", value: search), .init(name: "page", value: String(page))]
+            url.queryItems = [.init(name: "search", value: search), .init(name: "page", value: String(page)), .init(name: "assignedOnly", value: showCatalog ? "false" : "true"), .init(name: "grouped", value: "true")]
         } else {
             url.path = "purchase-orders"
             url.queryItems = [.init(name: "projectId", value: projectID), .init(name: "limit", value: "25"),
@@ -826,18 +837,45 @@ private struct ProjectInventoryPurchasing: View {
                 }
             }
             if tab == .inventory {
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        Text(showCatalog ? "Inventory catalog" : "Inventory").font(.headline)
+                        Spacer()
+                        inventoryActions
+                    }
+                    VStack(alignment: .trailing) {
+                        Text(showCatalog ? "Inventory catalog" : "Inventory").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+                        inventoryActions
+                    }
+                }
+                if canOrder {
+                    Button(showCatalog ? "Show project inventory" : "Browse inventory for purchasing") {
+                        showCatalog.toggle()
+                        search = ""
+                        page = 1
+                    }
+                }
                 TextField("Search name or SKU", text: $search)
                     .onChange(of: search) { _, _ in page = 1 }
-            } else if orderFilter != nil {
-                Button("Show all purchase orders") { changeTab(tab) }
+            } else {
+                if orderFilter != nil {
+                    Button("Show all purchase orders") { draftID = nil; changeTab(tab) }
+                }
             }
+            if let orderError { Text(orderError).foregroundStyle(.red) }
             if let error {
                 Text(error).foregroundStyle(.red)
                 Button("Retry") { revision += 1 }
             } else if let rows {
-                if rows.isEmpty { Text(tab == .inventory ? "No products found." : "No linked purchase orders.") }
-                ForEach(rows) { row in
-                    if tab == .inventory { inventoryRow(row) } else { purchaseRow(row) }
+                if rows.isEmpty {
+                    Text(tab == .inventory
+                         ? (search.isEmpty && !showCatalog ? #"There are no items in this project's inventory, select "Add Items" or "Import Collection" to add some."# : "No matching project inventory items.")
+                         : "No linked purchase orders.")
+                }
+                if tab == .inventory {
+                    inventoryTable(rows)
+                } else {
+                    ForEach(rows) { purchaseRow($0) }
                 }
                 if page > 1 || more {
                     HStack {
@@ -853,17 +891,72 @@ private struct ProjectInventoryPurchasing: View {
                 ProgressView()
             }
         }
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast).font(.footnote.weight(.semibold))
+                    .padding(12).foregroundStyle(.white)
+                    .background(.black.opacity(0.85), in: Capsule())
+                    .padding().allowsHitTesting(false)
+            }
+        }
+        .onDisappear { toastTask?.cancel(); toast = nil }
         .workspaceSurface()
         .navigationTitle(tab == .shipping ? tab.rawValue : "Inventory & Purchasing")
         .task(id: "\(requestPath):\(revision)") { await load() }
         .onAppear { revision += 1 }
         .refreshable { await load() }
+        .sheet(isPresented: $addingItems) {
+            ProjectInventoryPicker(session: session, membership: membership, path: "\(projectPath)/inventory") { lines in
+                try await addInventory(lines)
+                addingItems = false
+            }
+        }
+        .sheet(isPresented: $importingCollection) {
+            NativeCollectionImportPicker(session: session, membership: membership, productsOnly: true) { lines in
+                try await addInventory(lines)
+                importingCollection = false
+            }
+        }
         .sheet(item: $editor) { entry in
             ProjectInventoryEditor(session: session, membership: membership, projectPath: projectPath, entry: entry) {
                 if entry.mode == .assign { page = 1 }
                 revision += 1
             }
         }
+    }
+
+    @ViewBuilder private var inventoryActions: some View {
+        if !showCatalog && canAssign && rows != nil {
+            HStack {
+                Button("Add Items") { addingItems = true }
+                if canImport { Button("Import Collection") { importingCollection = true } }
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+
+    private func addInventory(_ lines: [[String: Any]]) async throws {
+        var quantities: [Int: Double] = [:]
+        for line in lines {
+            guard let id = line["productId"] as? Int, let quantity = line["quantity"] as? Double else {
+                throw APIError.invalidResponse
+            }
+            quantities[id, default: 0] += quantity
+        }
+        let products = quantities.keys.sorted()
+        let items = products.map { ["productId": $0, "quantity": (quantities[$0, default: 0] * 100).rounded() / 100] as [String: Any] }
+        let key = products.map { "\($0):\(quantities[$0, default: 0])" }.joined(separator: ",")
+        let requestID = pendingRequests[key] ?? UUID().uuidString
+        pendingRequests[key] = requestID
+        _ = try await session.business { api, token in
+            try await api.operation("\(projectPath)/inventory/assignments", token: token, membership: membership,
+                                    method: "POST", body: ["requestId": requestID, "items": items])
+        }
+        pendingRequests[key] = nil
+        showCatalog = false
+        search = ""
+        page = 1
+        revision += 1
     }
 
     private func changeTab(_ section: SectionTab, orderID: String? = nil) {
@@ -884,7 +977,8 @@ private struct ProjectInventoryPurchasing: View {
             let object = data as? [String: Any]
             let items = try APIClient.operationRows(data)
             canAssign = !archived && (object?["canAssign"] as? Bool == true)
-            canOrder = !archived && (object?["canOrder"] as? Bool == true)
+            canImport = object?["canImport"] as? Bool == true
+            if tab == .inventory { canOrder = !archived && (object?["canOrder"] as? Bool == true) }
             canManage = !archived && (object?["canManage"] as? Bool == true)
             canChangeStatus = !archived && (object?["canChangeStatus"] as? Bool == true)
             let total = (object?["pagination"] as? [String: Any])?["total"] as? Int ?? 0
@@ -895,32 +989,115 @@ private struct ProjectInventoryPurchasing: View {
         }
     }
 
-    private func inventoryRow(_ row: OperationRow) -> some View {
-        let orders = (row.value["orders"] as? [[String: Any]] ?? []).map { OperationRow(value: $0) }
-        return VStack(alignment: .leading, spacing: 8) {
-            Text(row.title).font(.headline)
-            Text([row.text("sku"), row.text("unit")].filter { !$0.isEmpty }.joined(separator: " · "))
-                .foregroundStyle(.secondary)
-            Text("\(row.text("available")) available · \(row.text("assignedQuantity")) assigned to this project")
-            ForEach(orders) { order in
-                Button("\(order.title) · \(order.text("status").replacingOccurrences(of: "_", with: " "))") {
-                    changeTab(.purchasing, orderID: order.id)
+    private func inventoryTable(_ items: [OperationRow]) -> some View {
+        let groups: [(String, String, Color)] = [
+            ("product", "Products", .orange), ("labor", "Labor", .blue),
+            ("tool", "Tools", .green), ("equipment", "Equipment", .purple),
+            ("estimate-only", "Other estimate items", .gray)
+        ]
+        return ScrollView(.horizontal) {
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                GridRow {
+                    Text("Title")
+                    Text("Price")
+                    Text("Available")
+                    Text("Assigned")
+                    Color.clear.frame(width: 44, height: 1)
+                }
+                .font(.caption.weight(.semibold))
+                ForEach(groups.indices.filter { groups[$0].0 != "estimate-only" || items.contains { $0.text("itemType") == "estimate-only" } }, id: \.self) { index in
+                    let (type, title, color) = groups[index]
+                    Text(title).font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8).background(color.opacity(0.12))
+                        .gridCellColumns(5)
+                    ForEach(items.filter { $0.text("itemType") == type }) { row in
+                        inventoryRow(row)
+                        Divider().gridCellColumns(5)
+                    }
                 }
             }
-            if canAssign && ((Double(row.text("available")) ?? 0) > 0 || (Double(row.text("assignedQuantity")) ?? 0) > 0) {
-                Button("Edit assignment") { editor = .init(row: row, mode: .assign) }
-            }
-            if canOrder {
-                Button(orders.isEmpty ? "Create purchase order" : "Create additional order") { editor = .init(row: row, mode: .order) }
-            }
+            .padding(.vertical, 4)
         }
         .buttonStyle(.borderless)
     }
 
+    private func inventoryRow(_ row: OperationRow) -> some View {
+        let orders = (row.value["orders"] as? [[String: Any]] ?? []).map { OperationRow(value: $0) }
+        return GridRow {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.title).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
+                if let quantity = Double(row.text("estimatedQuantity")) {
+                    Text("Estimated: \(quantity.formatted())").foregroundStyle(.secondary)
+                }
+                ForEach(orders) { order in
+                    Button(order.title) { changeTab(.purchasing, orderID: order.id) }
+                }
+            }.frame(width: 112, alignment: .leading)
+            Text(Double(row.text("price"))?.formatted(.currency(code: "USD")) ?? "—")
+            Text(value(row, "available"))
+            if row.text("itemType") == "product", canAssign,
+               (Double(row.text("available")) ?? 0) > 0 || (Double(row.text("assignedQuantity")) ?? 0) > 0 {
+                Button(row.text("assignedQuantity")) { editor = .init(row: row, mode: .assign) }
+                    .accessibilityLabel("Edit assignment for \(row.title), \(row.text("assignedQuantity")) assigned")
+            } else {
+                Text(value(row, "assignedQuantity"))
+            }
+            if canOrder && ["product", "tool", "equipment"].contains(row.text("itemType")) {
+                Button { Task { await addToOrder(row) } } label: {
+                    Image(systemName: "truck.box").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Add \(row.title) to purchase order")
+                .disabled(orderBusy)
+            } else {
+                Color.clear.frame(width: 44, height: 1)
+            }
+        }.font(.caption)
+    }
+
+    @MainActor private func addToOrder(_ row: OperationRow) async {
+        guard !orderBusy, let id = Int(row.id) else { return }
+        orderBusy = true
+        orderError = nil
+        defer { orderBusy = false }
+        let key = "order:\(draftID ?? ""):\(row.text("itemType")):\(id)"
+        let requestID = pendingRequests[key] ?? UUID().uuidString
+        pendingRequests[key] = requestID
+        var body: [String: Any] = [
+            "requestId": requestID, "productId": id, "itemType": row.text("itemType"),
+            "quantity": 1, "vendor": "", "expectedDeliveryDate": NSNull()
+        ]
+        if let draftID { body["orderId"] = draftID }
+        let payload = body
+        do {
+            let result = try await session.business { api, token in
+                try await api.operation("\(projectPath)/inventory/orders", token: token, membership: membership,
+                                        method: "POST", body: payload)
+            }
+            guard let id = (result as? [String: Any])?["id"] as? String else { throw APIError.invalidResponse }
+            pendingRequests[key] = nil
+            draftID = id
+            changeTab(.purchasing, orderID: id)
+            revision += 1
+            toastTask?.cancel()
+            toast = "\(row.title) added to purchase order"
+            toastTask = Task {
+                try? await Task.sleep(for: .milliseconds(1500))
+                if !Task.isCancelled { toast = nil }
+            }
+        } catch {
+            orderError = (error as? APIError)?.message ?? "The item could not be added."
+        }
+    }
+
     private func purchaseRow(_ row: OperationRow) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(row.title).font(.headline)
-            Text(row.text("status").replacingOccurrences(of: "_", with: " ").capitalized)
+            if tab == .shipping {
+                ProjectShippingStatusRow(order: row)
+            } else {
+                Text(row.title).font(.headline)
+                Text(row.text("status").replacingOccurrences(of: "_", with: " ").capitalized)
+            }
             LabeledContent("Supplier", value: value(row, "vendor"))
             LabeledContent("Cost", value: Double(row.text("total"))?.formatted(.currency(code: "USD")) ?? "—")
             LabeledContent("Order date", value: value(row, "orderedAt", date: true))
@@ -936,6 +1113,11 @@ private struct ProjectInventoryPurchasing: View {
                 if canManage { Button("Edit shipping details") { editor = .init(row: row, mode: .shipment) } }
                 Button("View in Purchasing") { changeTab(.purchasing, orderID: row.id) }
             } else {
+                if orderFilter != nil {
+                    ForEach((row.value["lineItems"] as? [[String: Any]] ?? []).map { OperationRow(value: $0) }) { line in
+                        Text("\(line.text("nameSnapshot")) × \(line.text("quantity"))")
+                    }
+                }
                 NavigationLink("Manage purchase order") {
                     OperationalDetail(session: session, membership: membership, module: .purchasing, id: row.id,
                                       readOnlyPurchase: !canChangeStatus)
@@ -949,6 +1131,36 @@ private struct ProjectInventoryPurchasing: View {
     private func value(_ row: OperationRow, _ key: String, date: Bool = false) -> String {
         let value = row.text(key)
         return value.isEmpty ? "—" : date ? String(value.prefix(10)) : value
+    }
+}
+
+private struct ProjectShippingStatusRow: View {
+    let order: OperationRow
+    @State private var showsStatus = false
+
+    private var status: String {
+        switch order.text("status") {
+        case "draft": return "Not ordered"
+        case "shipped": return "Shipped"
+        case "received": return "Delivered"
+        case "cancelled": return "Cancelled"
+        default: return "Ordered"
+        }
+    }
+
+    var body: some View {
+        Button { showsStatus = true } label: {
+            HStack {
+                Text(order.title).font(.headline)
+                Spacer()
+                Text(status).font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .alert("Status", isPresented: $showsStatus) {
+            Button("Close", role: .cancel) {}
+        } message: {
+            Text(status)
+        }
     }
 }
 
@@ -1194,6 +1406,10 @@ private struct ProjectInspections: View {
     @State private var saving = false
     @State private var requestID = UUID()
     @State private var location = ""
+    @State private var inspectionName = ""
+    @State private var inspectionReason = ""
+    @State private var status = ""
+    @State private var failureReason = ""
     @State private var inspectorName = ""
     @State private var previous = false
     @State private var notes = ""
@@ -1213,6 +1429,10 @@ private struct ProjectInspections: View {
                     requestID = UUID()
                     location = ""
                     inspectorName = ""
+                    inspectionName = ""
+                    inspectionReason = ""
+                    status = ""
+                    failureReason = ""
                     previous = false
                     notes = ""
                     date = .now
@@ -1244,9 +1464,7 @@ private struct ProjectInspections: View {
                             .accessibilityAddTraits(previous == isPrevious ? .isSelected : [])
                         }
                     }
-                    TextField("Inspector name", text: $inspectorName)
                     DatePicker("Date", selection: $date, displayedComponents: .date)
-                    TextField("Location (optional)", text: $location)
                     requiredItemsEditor
                 }
                 .disabled(saving)
@@ -1257,7 +1475,15 @@ private struct ProjectInspections: View {
                     VStack(alignment: .leading, spacing: 4) {
                         let previousInspection = row.text("inspectionType") == "previous" ||
                             (row.text("inspectionType").isEmpty && row.text("scheduledDate") < dateString(.now))
-                        Text(inspectionLabel(previous: previousInspection)).font(.headline)
+                        Text(row.text("inspectionName").isEmpty ? inspectionLabel(previous: previousInspection) : row.text("inspectionName")).font(.headline)
+                        let outcome = row.text("status")
+                        Text(statusLabel(outcome))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .foregroundStyle(outcome == "needs_work" ? Color.black : Color.primary)
+                            .background(statusColor(outcome), in: Capsule())
+                        if !row.text("inspectionReason").isEmpty { Text(row.text("inspectionReason")) }
+                        if outcome == "failed" { Text("Failure Reason: \(row.text("failureReason"))") }
                         if !row.text("inspectorName").isEmpty { Text(row.text("inspectorName")) }
                         Text(row.text("scheduledDate")).font(.subheadline).foregroundStyle(.secondary)
                         if !row.text("location").isEmpty { Text(row.text("location")) }
@@ -1268,7 +1494,7 @@ private struct ProjectInspections: View {
                                 .disabled(saving)
                         } else {
                             if !savedNotes.isEmpty {
-                                Text("Notes").font(.subheadline.bold())
+                                Text("Note").font(.subheadline.bold())
                                 Text(savedNotes)
                             }
                             if !items.isEmpty {
@@ -1276,8 +1502,14 @@ private struct ProjectInspections: View {
                                 Text(items)
                             }
                             if canAdd && !editing {
-                                Button("Edit Notes & Required Items") {
+                                Button("Edit Inspection") {
                                     editingInspectionID = row.id
+                                    inspectionName = row.text("inspectionName")
+                                    inspectorName = row.text("inspectorName")
+                                    inspectionReason = row.text("inspectionReason")
+                                    location = row.text("location")
+                                    status = row.text("status")
+                                    failureReason = row.text("failureReason")
                                     requiredItems = items
                                     notes = savedNotes
                                     saveError = nil
@@ -1358,18 +1590,52 @@ private struct ProjectInspections: View {
         showingPunchList = true
     }
 
+    private func statusLabel(_ value: String) -> String {
+        switch value {
+        case "passed": "Passed"
+        case "needs_work": "Need Work"
+        case "failed": "Failed"
+        default: "Pending"
+        }
+    }
+
+    private func statusColor(_ value: String) -> Color {
+        switch value {
+        case "passed": .green.opacity(0.25)
+        case "needs_work": .yellow
+        case "failed": .red.opacity(0.25)
+        default: .gray.opacity(0.2)
+        }
+    }
+
     private var validDraft: Bool {
-        let name = inspectorName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return requiredItems.utf16.count <= 4000 && notes.utf16.count <= 4000 &&
-            (editingInspectionID != nil || (!name.isEmpty && name.utf16.count <= 250 && trimmedLocation.utf16.count <= 250))
+        let names = [inspectionName, inspectorName, location]
+        return names.allSatisfy { (1...250).contains($0.trimmingCharacters(in: .whitespacesAndNewlines).utf16.count) } &&
+            [requiredItems, notes, inspectionReason, failureReason].allSatisfy { $0.utf16.count <= 4000 } &&
+            (status != "failed" || !failureReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     private var requiredItemsEditor: some View {
         Group {
-            TextField("Notes", text: $notes, axis: .vertical)
-                .lineLimit(3...8)
+            HStack {
+                TextField("Inspection Name", text: $inspectionName)
+                TextField("Inspector Name", text: $inspectorName)
+            }
+            TextField("Reason for inspection", text: $inspectionReason, axis: .vertical)
+            TextField("Location", text: $location)
             TextField("Required Items", text: $requiredItems, axis: .vertical)
                 .lineLimit(3...8)
+            TextField("Note", text: $notes, axis: .vertical)
+                .lineLimit(3...8)
+            Picker("Status", selection: $status) {
+                ForEach(["", "passed", "needs_work", "failed"], id: \.self) { value in
+                    Text(statusLabel(value)).tag(value)
+                }
+            }
+            .listRowBackground(statusColor(status))
+            if status == "failed" {
+                TextField("Failure Reason", text: $failureReason, axis: .vertical)
+            }
             if let saveError { Text(saveError).foregroundStyle(.red) }
             Button(saving ? "Saving…" : "Save Inspection") {
                 Task { await save() }
@@ -1402,11 +1668,15 @@ private struct ProjectInspections: View {
         defer { saving = false }
         let editingID = editingInspectionID
         let endpoint = editingID.map { "\(path)/\($0)" } ?? path
-        let body = editingID == nil
-            ? ["id": requestID.uuidString, "location": trimmedLocation, "scheduledDate": dateString(date),
-               "inspectorName": inspectorName.trimmingCharacters(in: .whitespacesAndNewlines),
-               "inspectionType": previous ? "previous" : "upcoming", "notes": notes, "requiredItems": requiredItems]
-            : ["requiredItems": requiredItems, "notes": notes]
+        var details = ["inspectionName": inspectionName, "inspectorName": inspectorName,
+                       "inspectionReason": inspectionReason, "location": trimmedLocation, "notes": notes,
+                       "requiredItems": requiredItems, "status": status, "failureReason": failureReason]
+        if editingID == nil {
+            details["id"] = requestID.uuidString
+            details["scheduledDate"] = dateString(date)
+            details["inspectionType"] = previous ? "previous" : "upcoming"
+        }
+        let body = details
         do {
             let result = try await session.business { api, token in
                 try await api.operation(endpoint, token: token, membership: membership, method: editingID == nil ? "POST" : "PATCH", body: body)
@@ -1439,12 +1709,17 @@ private struct ProjectUpdateNotes: View {
     @State private var rows: [OperationRow]?
     @State private var requestID: UUID?
     @State private var note = ""
+    @State private var itemName = ""
+    @State private var itemLocation = ""
     @State private var saving = false
     @State private var loadError: String?
     @State private var saveError: String?
 
     private var validNote: Bool {
-        !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && note.utf16.count <= 4000
+        !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && note.utf16.count <= 4000 &&
+            (!addingItem || [itemName, itemLocation].allSatisfy {
+                (1...250).contains($0.trimmingCharacters(in: .whitespacesAndNewlines).utf16.count)
+            })
     }
 
     var body: some View {
@@ -1452,14 +1727,18 @@ private struct ProjectUpdateNotes: View {
             if let rows {
                 if punchList {
                     let items = rows.compactMap { $0.value["completed"] as? Bool }
-                    Text(items.isEmpty ? (inspectionPunchList ? "No punch-list items yet." : "No prep items yet.") : "\(items.filter { !$0 }.count) of \(items.count) items open")
+                    Text(items.isEmpty ? "No punch-list items yet." : "\(items.filter { !$0 }.count) of \(items.count) items open")
                         .foregroundStyle(.secondary)
                     if let statusError { Text(statusError).foregroundStyle(.red) }
                 }
                 if canAdd {
                     Section {
                         if requestID != nil {
-                            TextField(addingItem ? (inspectionPunchList ? "What needs to be done?" : "What needs to be done before inspection?") : "Update note", text: $note, axis: .vertical)
+                            if addingItem {
+                                TextField("Name", text: $itemName)
+                                TextField("Location", text: $itemLocation)
+                            }
+                            TextField(addingItem ? "Reason" : "Update note", text: $note, axis: .vertical)
                                 .lineLimit(3...8)
                             if let saveError { Text(saveError).foregroundStyle(.red) }
                             Button(saving ? "Saving…" : (addingItem ? "Save Item" : "Save Note")) { Task { await save() } }
@@ -1467,7 +1746,7 @@ private struct ProjectUpdateNotes: View {
                             Button("Cancel", role: .cancel) { requestID = nil }
                         } else {
                             if punchList {
-                                Button(inspectionPunchList ? "Add Punch-list Item" : "Add Prep Item") { startDraft(addingItem: true) }
+                                Button("Add Punch-list Item") { startDraft(addingItem: true) }
                             }
                             if !inspectionPunchList {
                                 Button("Add Update Note") { startDraft(addingItem: false) }
@@ -1479,19 +1758,28 @@ private struct ProjectUpdateNotes: View {
                 if !punchList && rows.isEmpty { Text("No update notes yet.").foregroundStyle(.secondary) }
                 ForEach(rows) { row in
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(row.text("text"))
                         if punchList, let completed = row.value["completed"] as? Bool {
-                            Text(completed ? "Ready" : "Open").font(.subheadline).foregroundStyle(.secondary)
-                            if canAdd {
-                                Button(completed ? "Reopen" : "Mark Ready") {
-                                    Task { await setCompleted(row, completed: !completed) }
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(saving)
+                            let name = row.text("name")
+                            Button {
+                                Task { await setCompleted(row, completed: !completed) }
+                            } label: {
+                                Label(name.isEmpty ? row.text("text") : name,
+                                      systemImage: completed ? "checkmark.square.fill" : "square")
+                                    .strikethrough(completed)
                             }
-                        } else if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(row.text("createdAt")) {
+                            .buttonStyle(.borderless)
+                            .disabled(!canAdd || saving)
+                            .accessibilityAddTraits(completed ? .isSelected : [])
+                            if !name.isEmpty {
+                                Text(row.text("location"))
+                                Text(row.text("text"))
+                            }
+                        } else {
+                            Text(row.text("text"))
+                            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(row.text("createdAt")) {
                             Text((punchList ? "Update note · " : "") + date.formatted(date: .abbreviated, time: .omitted))
-                                .font(.subheadline).foregroundStyle(.secondary)
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -1528,6 +1816,8 @@ private struct ProjectUpdateNotes: View {
         self.addingItem = addingItem
         requestID = UUID()
         note = ""
+        itemName = ""
+        itemLocation = ""
         saveError = nil
     }
 
@@ -1556,7 +1846,11 @@ private struct ProjectUpdateNotes: View {
         saveError = nil
         defer { saving = false }
         var draft = ["id": requestID.uuidString, "text": note]
-        if addingItem { draft["kind"] = "item" }
+        if addingItem {
+            draft["kind"] = "item"
+            draft["name"] = itemName
+            draft["location"] = itemLocation
+        }
         let body = draft
         do {
             let result = try await session.business { api, token in
@@ -1584,6 +1878,7 @@ private struct ProjectDocuments: View {
     @State private var deleteSuccess: String?
     @State private var documentRevision = 0
     @State private var openingDraft = false
+    @State private var pickingEstimate = false
     @State private var savedDraftID: Int?
     @State private var kind = ""
     @State private var search = ""
@@ -1591,10 +1886,11 @@ private struct ProjectDocuments: View {
     var body: some View {
         List {
             if canCreate {
-                Button("Create estimate draft") {
+                Button("New Estimate") {
                     savedDraftID = nil
                     openingDraft = true
                 }
+                Button("Add Existing Estimate") { pickingEstimate = true }
             }
             Picker("Document type", selection: $kind) {
                 Text("All").tag(""); Text("Estimate").tag("estimate"); Text("Draft").tag("draft")
@@ -1614,6 +1910,14 @@ private struct ProjectDocuments: View {
                 }
             }
         }
+        .sheet(isPresented: $pickingEstimate) {
+            ExistingProjectEstimatePicker(session: session, membership: membership, projectID: project.id) {
+                kind = ""
+                search = ""
+                documentRevision += 1
+                pickingEstimate = false
+            }
+        }
         .searchable(text: $search, prompt: "Customer name")
         .safeAreaInset(edge: .top) {
             if let deleteSuccess {
@@ -1629,6 +1933,99 @@ private struct ProjectDocuments: View {
             }
         }
         .workspaceSurface().navigationTitle("Project documents")
+    }
+}
+
+private struct ExistingProjectEstimatePicker: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var session: Session
+    let membership: String
+    let projectID: String
+    let onAdded: () -> Void
+    @State private var rows: [Document] = []
+    @State private var selected: Int?
+    @State private var hasMore = false
+    @State private var loading = true
+    @State private var saving = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(rows) { row in
+                    Button {
+                        selected = row.id
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(row.number)
+                                Text("\(row.customerName ?? "Customer") · \(row.estimateState.capitalized)")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if selected == row.id { Image(systemName: "checkmark") }
+                        }
+                    }
+                    .accessibilityAddTraits(selected == row.id ? .isSelected : [])
+                }
+                if loading { ProgressView("Loading estimates…") }
+                if let error {
+                    Text(error).foregroundStyle(.red)
+                    Button("Refresh estimates") { Task { await load(reset: true) } }
+                } else if rows.isEmpty && !loading {
+                    Text("No available estimates for this project’s client.")
+                }
+                if hasMore && !loading { Button("Load more") { Task { await load(reset: false) } } }
+            }
+            .disabled(saving || loading)
+            .navigationTitle("Add Existing Estimate")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "Adding…" : "Add Estimate") { Task { await add() } }
+                        .disabled(selected == nil || saving || loading)
+                }
+            }
+        }
+        .interactiveDismissDisabled(saving)
+        .task { await load(reset: true) }
+    }
+
+    private func load(reset: Bool) async {
+        loading = true
+        error = nil
+        if reset { rows = []; selected = nil; hasMore = false }
+        defer { loading = false }
+        let offset = rows.count
+        do {
+            let page = try await session.business { api, token in
+                try await api.documents(accessToken: token, membership: membership, search: "", kind: nil,
+                                        offset: offset, availableForProject: projectID)
+            }
+            rows += page
+            hasMore = page.count == 25
+        } catch is CancellationError {
+            return
+        } catch {
+            self.error = (error as? APIError)?.message ?? "Could not load estimates."
+        }
+    }
+
+    private func add() async {
+        guard let selected, !saving else { return }
+        saving = true
+        error = nil
+        defer { saving = false }
+        do {
+            try await session.business { api, token in
+                _ = try await api.operation("estimates/\(selected)", token: token, membership: membership,
+                                            method: "PATCH", body: ["projectId": projectID, "attachToProject": true])
+            }
+            onAdded()
+        } catch {
+            self.error = (error as? APIError)?.message ?? "Could not add the estimate."
+        }
     }
 }
 
@@ -2970,10 +3367,102 @@ private struct CollectionSelectionEditor: View {
     }
 }
 
+private struct ProjectInventoryPicker: View {
+    let session: Session
+    let membership: String
+    let path: String
+    let add: ([[String: Any]]) async throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    @State private var page = 1
+    @State private var rows: [OperationRow] = []
+    @State private var quantities: [String: String] = [:]
+    @State private var more = false
+    @State private var busy = false
+    @State private var loading = true
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                TextField("Search name or SKU", text: $search)
+                    .onChange(of: search) { _, _ in page = 1 }
+                if let error { Text(error).foregroundStyle(.red) }
+                if loading { ProgressView() }
+                if !loading && error == nil && rows.isEmpty { Text("No products with available stock found on this page.") }
+                ForEach(rows) { row in
+                    VStack(alignment: .leading) {
+                        Text(row.title).font(.headline)
+                        Text("\(row.text("available")) available").foregroundStyle(.secondary)
+                        TextField("Quantity to add", text: Binding(
+                            get: { quantities[row.id] ?? "" },
+                            set: { quantities[row.id] = $0.isEmpty ? nil : $0 }
+                        )).keyboardType(.decimalPad)
+                    }
+                }
+                if page > 1 || more {
+                    HStack {
+                        Button("Previous") { page -= 1 }.disabled(page == 1 || loading)
+                        Spacer()
+                        Button("Next") { page += 1 }.disabled(!more || loading)
+                    }.buttonStyle(.borderless)
+                }
+                Button("Add Items") { Task { await save() } }.disabled(quantities.isEmpty || busy)
+            }
+            .disabled(busy)
+            .workspaceSurface()
+            .navigationTitle("Add From Inventory")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(busy) } }
+            .task(id: "\(page):\(search)") { await load() }
+        }.interactiveDismissDisabled(busy)
+    }
+
+    private func load() async {
+        var url = URLComponents()
+        url.path = path
+        url.queryItems = [.init(name: "search", value: search), .init(name: "page", value: String(page))]
+        loading = true
+        error = nil
+        do {
+            let data = try await session.business { api, token in
+                try await api.operation(url.string ?? path, token: token, membership: membership)
+            }
+            guard !Task.isCancelled else { return }
+            rows = try APIClient.operationRows(data).filter { (Double($0.text("available")) ?? 0) > 0 }
+            more = (data as? [String: Any])?["hasMore"] as? Bool == true
+        } catch {
+            guard !Task.isCancelled else { return }
+            rows = []
+            more = false
+            self.error = (error as? APIError)?.message ?? "Could not load inventory."
+        }
+        loading = false
+    }
+
+    private func save() async {
+        var lines: [[String: Any]] = []
+        for (key, value) in quantities {
+            guard let id = Int(key), let quantity = Double(value), quantity.isFinite, quantity > 0,
+                  abs(quantity * 100 - (quantity * 100).rounded()) < 0.002 else {
+                error = "Enter a positive quantity with up to two decimal places for each product."
+                return
+            }
+            lines.append(["productId": id, "quantity": quantity])
+        }
+        busy = true
+        error = nil
+        defer { busy = false }
+        do { try await add(lines) }
+        catch { self.error = (error as? APIError)?.message ?? error.localizedDescription }
+    }
+}
+
 private struct NativeCollectionImportPicker: View {
     @ObservedObject var session: Session
     let membership: String
-    let add: ([[String:Any]]) -> Void
+    var productsOnly = false
+    let add: ([[String:Any]]) async throws -> Void
+    @Environment(\.dismiss) private var dismiss
     @State private var rows: [OperationRow] = []
     @State private var preview: [[String:Any]]?
     @State private var error: String?
@@ -2987,14 +3476,23 @@ private struct NativeCollectionImportPicker: View {
                     ForEach(preview.indices,id:\.self) { i in
                         Text("\(preview[i]["name"] as? String ?? "Item") — \(String(describing:preview[i]["quantity"] ?? 0)) × \(String(describing:preview[i]["unitPrice"] ?? 0))")
                     }
-                    Button("Add reviewed lines to draft") { add(preview) }.disabled(preview.isEmpty || busy)
+                    if productsOnly && preview.isEmpty { Text("This collection has no products to add.") }
+                    Button(productsOnly ? "Import Collection" : "Add reviewed lines to draft") {
+                        Task {
+                            busy = true
+                            error = nil
+                            defer { busy = false }
+                            do { try await add(preview) }
+                            catch { self.error = (error as? APIError)?.message ?? error.localizedDescription }
+                        }
+                    }.disabled(preview.isEmpty || busy)
                     Button("Choose another collection") { self.preview = nil }
                 } else {
                     ForEach(rows) { row in
                         Button(row.title) { Task {
                             busy = true; error = nil; defer { busy = false }
                             do {
-                                let result = try await session.business { api,token in try await api.operation("collections/\(row.id)/import-preview",token:token,membership:membership) }
+                                let result = try await session.business { api,token in try await api.operation("collections/\(row.id)/import-preview" + (productsOnly ? "?productsOnly=true" : ""),token:token,membership:membership) }
                                 guard let object = result as? [String:Any],let lines = object["lineItems"] as? [[String:Any]] else { throw APIError.invalidResponse }
                                 preview = lines
                             } catch { self.error = "Could not price this collection. Review its inventory and retry." }
@@ -3002,8 +3500,9 @@ private struct NativeCollectionImportPicker: View {
                     }
                     Button("Refresh / retry") { Task { await load() } }
                 }
-            }.workspaceSurface().navigationTitle("Import collection").task { await load() }
-        }
+            }.workspaceSurface().navigationTitle("Import Collection").task { await load() }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(busy) } }
+        }.interactiveDismissDisabled(busy)
     }
     private func load() async {
         busy = true; defer { busy = false }
