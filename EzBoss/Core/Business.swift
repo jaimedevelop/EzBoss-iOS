@@ -532,3 +532,24 @@ extension APIClient {
         return try JSONDecoder().decode(CompanyContactAppendResult.self, from: data)
     }
 }
+
+extension APIClient {
+    func uploadProjectAttachment(_ path: String, token: String, membership: String, name: String, bytes: Data) async throws -> OperationRow {
+        let boundary = "EzBoss-" + UUID().uuidString
+        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n\(name)\r\n".utf8)
+        body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8))
+        body.append(bytes)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        let (data, status) = try await resource(path, token: token, membership: membership, method: "POST",
+                                               body: body, contentType: "multipart/form-data; boundary=\(boundary)", timeout: 60)
+        let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if status != 201 {
+            if status != 401, let message = result?["error"] as? String {
+                throw NSError(domain: "EzBoss.ProjectAttachment", code: status, userInfo: [NSLocalizedDescriptionKey: message])
+            }
+            try checkResourceStatus(status)
+        }
+        guard let result else { throw APIError.invalidResponse }
+        return OperationRow(value: result)
+    }
+}

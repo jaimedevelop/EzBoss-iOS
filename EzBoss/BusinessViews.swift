@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import CoreLocation
+import UniformTypeIdentifiers
 
 @MainActor
 final class BusinessModel: ObservableObject {
@@ -1394,6 +1395,142 @@ private struct ProjectTeam: View {
     }
 }
 
+private struct ProjectFinancials: View {
+    struct Money: Decodable {
+        let amount: Double
+        let currency: String
+    }
+
+    struct Category: Decodable {
+        let category: String
+        let amount: Double
+        let currency: String
+    }
+
+    struct Receipt: Decodable, Identifiable {
+        let id, date, name, category, orderNumber, currency: String
+        let amount: Double
+    }
+
+    struct Workday: Decodable {
+        let date: String
+        let hours: Double
+        let amount: Double?
+        let unpriced: Int
+    }
+
+    struct Report: Decodable {
+        let available: Bool
+        let estimatedMaterials: Double?
+        let unpricedEstimateLines, unpricedReceipts: Int
+        let documentedTotals: [Money]
+        let costs: [Category]
+        let receipts: [Receipt]
+        let dailyLabor: [Workday]
+    }
+
+    let session: Session
+    let membership: String
+    let projectID: String
+    @State private var report: Report?
+    @State private var failed = false
+
+    private func money(_ amount: Double, currency: String = "USD") -> String {
+        amount.formatted(.currency(code: currency))
+    }
+
+    var body: some View {
+        List {
+            if let report {
+                if !report.available {
+                    Text("The linked estimates have no usable cost values.")
+                } else if report.estimatedMaterials == nil && report.documentedTotals.isEmpty {
+                    Text("No priced receipts or labor costs have been recorded for this project.")
+                }
+                if report.estimatedMaterials != nil || !report.documentedTotals.isEmpty {
+                    Section("Cost summary") {
+                        if let materials = report.estimatedMaterials {
+                            LabeledContent("Estimated materials", value: money(materials))
+                            Text("Linked estimate quantities at current catalog cost").font(.caption)
+                        }
+                        ForEach(report.documentedTotals, id: \.currency) { total in
+                            LabeledContent("Known cost · \(total.currency)", value: money(total.amount, currency: total.currency))
+                        }
+                    }
+                }
+                if report.unpricedEstimateLines > 0 {
+                    Text("\(report.unpricedEstimateLines) linked estimate line(s) have no usable estimated cost.").font(.caption)
+                }
+                if !report.costs.isEmpty {
+                    Section("Documented cost by category") {
+                        ForEach(report.documentedTotals, id: \.currency) { total in
+                            let costs = report.costs.filter { $0.currency == total.currency }
+                            let maximum = max(1, costs.map(\.amount).max() ?? 0)
+                            ForEach(costs, id: \.category) { cost in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    LabeledContent(cost.category, value: money(cost.amount, currency: cost.currency))
+                                    ProgressView(value: cost.amount, total: maximum)
+                                        .tint(WorkspaceDesign.primary).accessibilityHidden(true)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !report.dailyLabor.isEmpty {
+                    Section("Daily labor cost") {
+                        Text("Closed workdays at the current hourly rate from linked estimate labor items.").font(.caption)
+                        ForEach(report.dailyLabor, id: \.date) { day in
+                            let hours = day.hours.formatted(.number.precision(.fractionLength(2)))
+                            LabeledContent("\(day.date) · \(hours) hr", value: day.amount.map { money($0) } ?? "Cost unavailable")
+                            if day.unpriced > 0 {
+                                Text("\(day.unpriced) workday(s) without a clear rate").font(.caption)
+                            }
+                        }
+                    }
+                }
+                if !report.receipts.isEmpty || report.unpricedReceipts > 0 {
+                    Section("Purchase receipt timeline") {
+                        if report.unpricedReceipts > 0 {
+                            Text("\(report.unpricedReceipts) receipt(s) have no recorded price.").font(.caption)
+                        }
+                        ForEach(report.receipts) { receipt in
+                            LabeledContent {
+                                Text(money(receipt.amount, currency: receipt.currency))
+                            } label: {
+                                Text(receipt.name)
+                                Text("\(receipt.date.prefix(10)) · \(receipt.orderNumber) · \(receipt.category)").font(.caption)
+                            }
+                        }
+                    }
+                }
+            } else if failed {
+                Text("Could not load project financials. Check your access or try again.")
+                Button("Retry") { Task { await load() } }
+            } else {
+                ProgressView("Loading financials")
+            }
+        }
+        .navigationTitle("Financials")
+        .task(id: projectID) { await load() }
+        .refreshable { await load() }
+    }
+
+    private func load() async {
+        failed = false
+        do {
+            let response = try await session.business { api, token in
+                try await api.operation("projects/\(projectID)/financials", token: token, membership: membership)
+            }
+            report = try JSONDecoder().decode(Report.self, from: JSONSerialization.data(withJSONObject: response))
+        } catch is CancellationError {
+            return
+        } catch {
+            report = nil
+            failed = true
+        }
+    }
+}
+
 private struct ProjectInspections: View {
     let session: Session
     let membership: String
@@ -1406,7 +1543,7 @@ private struct ProjectInspections: View {
     @State private var saving = false
     @State private var requestID = UUID()
     @State private var location = ""
-    @State private var inspectionName = ""
+    @State private var inspectionNumber = ""
     @State private var inspectionReason = ""
     @State private var status = ""
     @State private var failureReason = ""
@@ -1429,7 +1566,7 @@ private struct ProjectInspections: View {
                     requestID = UUID()
                     location = ""
                     inspectorName = ""
-                    inspectionName = ""
+                    inspectionNumber = String((rows?.count ?? 0) + 1)
                     inspectionReason = ""
                     status = ""
                     failureReason = ""
@@ -1473,9 +1610,7 @@ private struct ProjectInspections: View {
                 if rows.isEmpty { Text("No inspections yet.").foregroundStyle(.secondary) }
                 ForEach(rows) { row in
                     VStack(alignment: .leading, spacing: 4) {
-                        let previousInspection = row.text("inspectionType") == "previous" ||
-                            (row.text("inspectionType").isEmpty && row.text("scheduledDate") < dateString(.now))
-                        Text(row.text("inspectionName").isEmpty ? inspectionLabel(previous: previousInspection) : row.text("inspectionName")).font(.headline)
+                        Text(row.text("inspectionName").isEmpty ? "Inspection \(row.text("inspectionNumber"))" : row.text("inspectionName")).font(.headline)
                         let outcome = row.text("status")
                         Text(statusLabel(outcome))
                             .padding(.horizontal, 8)
@@ -1504,7 +1639,7 @@ private struct ProjectInspections: View {
                             if canAdd && !editing {
                                 Button("Edit Inspection") {
                                     editingInspectionID = row.id
-                                    inspectionName = row.text("inspectionName")
+                                    inspectionNumber = row.text("inspectionNumber")
                                     inspectorName = row.text("inspectorName")
                                     inspectionReason = row.text("inspectionReason")
                                     location = row.text("location")
@@ -1609,7 +1744,7 @@ private struct ProjectInspections: View {
     }
 
     private var validDraft: Bool {
-        let names = [inspectionName, inspectorName, location]
+        let names = [inspectorName, location]
         return names.allSatisfy { (1...250).contains($0.trimmingCharacters(in: .whitespacesAndNewlines).utf16.count) } &&
             [requiredItems, notes, inspectionReason, failureReason].allSatisfy { $0.utf16.count <= 4000 } &&
             (status != "failed" || !failureReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1618,7 +1753,11 @@ private struct ProjectInspections: View {
     private var requiredItemsEditor: some View {
         Group {
             HStack {
-                TextField("Inspection Name", text: $inspectionName)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Inspection Number").font(.caption)
+                    Text("Inspection \(inspectionNumber)")
+                }
+                .accessibilityElement(children: .combine)
                 TextField("Inspector Name", text: $inspectorName)
             }
             TextField("Reason for inspection", text: $inspectionReason, axis: .vertical)
@@ -1668,7 +1807,7 @@ private struct ProjectInspections: View {
         defer { saving = false }
         let editingID = editingInspectionID
         let endpoint = editingID.map { "\(path)/\($0)" } ?? path
-        var details = ["inspectionName": inspectionName, "inspectorName": inspectorName,
+        var details = ["inspectorName": inspectorName,
                        "inspectionReason": inspectionReason, "location": trimmedLocation, "notes": notes,
                        "requiredItems": requiredItems, "status": status, "failureReason": failureReason]
         if editingID == nil {
@@ -1709,11 +1848,18 @@ private struct ProjectUpdateNotes: View {
     @State private var rows: [OperationRow]?
     @State private var requestID: UUID?
     @State private var note = ""
+    @State private var selectedItemNumbers: Set<Int> = []
     @State private var itemName = ""
     @State private var itemLocation = ""
     @State private var saving = false
     @State private var loadError: String?
     @State private var saveError: String?
+
+    private func itemTitle(_ row: OperationRow) -> String {
+        let name = row.text("name")
+        let prefix = (row.value["itemNumber"] as? Int).map { String(format: "%03d - ", $0) } ?? ""
+        return prefix + (name.isEmpty ? row.text("text") : name)
+    }
 
     private var validNote: Bool {
         !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && note.utf16.count <= 4000 &&
@@ -1735,11 +1881,50 @@ private struct ProjectUpdateNotes: View {
                     Section {
                         if requestID != nil {
                             if addingItem {
-                                TextField("Name", text: $itemName)
-                                TextField("Location", text: $itemLocation)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Image(systemName: "square").accessibilityHidden(true)
+                                        TextField("Name", text: $itemName)
+                                            .textFieldStyle(.roundedBorder)
+                                    }
+                                    HStack(alignment: .firstTextBaseline) {
+                                        Text("Location:").bold().accessibilityHidden(true)
+                                        TextField("Location", text: $itemLocation, prompt: Text(""))
+                                            .textFieldStyle(.roundedBorder)
+                                    }
+                                    HStack(alignment: .firstTextBaseline) {
+                                        Text("Reason:").bold().accessibilityHidden(true)
+                                        TextField("Reason", text: $note, prompt: Text(""), axis: .vertical)
+                                            .lineLimit(3...8)
+                                            .textFieldStyle(.roundedBorder)
+                                    }
+                                }
+                            } else {
+                                TextField("Update note", text: $note, axis: .vertical)
+                                    .lineLimit(3...8)
+                                if punchList && !inspectionPunchList {
+                                    let items = rows.compactMap { row in
+                                        (row.value["itemNumber"] as? Int).map { (number: $0, row: row) }
+                                    }.sorted { $0.number < $1.number }
+                                    if !items.isEmpty {
+                                        DisclosureGroup(selectedItemNumbers.isEmpty ? "Punch-list items" :
+                                            "Punch-list items (\(selectedItemNumbers.count) selected)") {
+                                            ForEach(items, id: \.number) { item in
+                                                Toggle(isOn: Binding(
+                                                    get: { selectedItemNumbers.contains(item.number) },
+                                                    set: { selected in
+                                                        if selected { selectedItemNumbers.insert(item.number) }
+                                                        else { selectedItemNumbers.remove(item.number) }
+                                                    }
+                                                )) {
+                                                    Label(itemTitle(item.row), systemImage: selectedItemNumbers.contains(item.number)
+                                                        ? "checkmark.square.fill" : "square")
+                                                }.toggleStyle(.button)
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            TextField(addingItem ? "Reason" : "Update note", text: $note, axis: .vertical)
-                                .lineLimit(3...8)
                             if let saveError { Text(saveError).foregroundStyle(.red) }
                             Button(saving ? "Saving…" : (addingItem ? "Save Item" : "Save Note")) { Task { await save() } }
                                 .disabled(!validNote)
@@ -1763,22 +1948,27 @@ private struct ProjectUpdateNotes: View {
                             Button {
                                 Task { await setCompleted(row, completed: !completed) }
                             } label: {
-                                Label(name.isEmpty ? row.text("text") : name,
+                                Label(itemTitle(row),
                                       systemImage: completed ? "checkmark.square.fill" : "square")
+                                    .fontWeight(.semibold)
                                     .strikethrough(completed)
                             }
                             .buttonStyle(.borderless)
                             .disabled(!canAdd || saving)
                             .accessibilityAddTraits(completed ? .isSelected : [])
                             if !name.isEmpty {
-                                Text(row.text("location"))
-                                Text(row.text("text"))
+                                Text("**Location:** \(row.text("location"))")
+                                Text("**Reason:** \(row.text("text"))")
                             }
                         } else {
                             Text(row.text("text"))
                             if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(row.text("createdAt")) {
-                            Text((punchList ? "Update note · " : "") + date.formatted(date: .abbreviated, time: .omitted))
+                                Text((punchList ? "Update note · " : "") + date.formatted(date: .abbreviated, time: punchList ? .shortened : .omitted))
                                     .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            if let numbers = row.value["punchItemNumbers"] as? [Int], !numbers.isEmpty {
+                                Text("Punch-list items: " + numbers.map { String(format: "%03d", $0) }.joined(separator: ", "))
+                                    .font(.subheadline)
                             }
                         }
                     }
@@ -1816,6 +2006,7 @@ private struct ProjectUpdateNotes: View {
         self.addingItem = addingItem
         requestID = UUID()
         note = ""
+        selectedItemNumbers = []
         itemName = ""
         itemLocation = ""
         saveError = nil
@@ -1845,11 +2036,13 @@ private struct ProjectUpdateNotes: View {
         saving = true
         saveError = nil
         defer { saving = false }
-        var draft = ["id": requestID.uuidString, "text": note]
+        var draft: [String: Any] = ["id": requestID.uuidString, "text": note]
         if addingItem {
             draft["kind"] = "item"
             draft["name"] = itemName
             draft["location"] = itemLocation
+        } else if punchList && !inspectionPunchList {
+            draft["punchItemNumbers"] = selectedItemNumbers.sorted()
         }
         let body = draft
         do {
@@ -4209,7 +4402,6 @@ private struct NativeBusinessRecords: View {
                 Button("No existing estimates") { showLocations(skipEstimates: true) }
                 Button("Continue") { showLocations(skipEstimates: false) }
                     .disabled(selectedEstimates.isEmpty)
-                Button("Cancel") { selected = nil; error = nil }
             }
         case 1:
             Section("Add workers and locations") {
@@ -4283,6 +4475,17 @@ private struct NativeBusinessRecords: View {
     var body: some View {
         Form {
             if project, let row = selected {
+                if row.id.isEmpty {
+                    Button {
+                        selected = nil
+                        error = nil
+                    } label: {
+                        Label("Back to Projects", systemImage: "arrow.left")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(busy)
+                    .listRowBackground(Color.clear)
+                }
                 Text(row.id.isEmpty ? "Create New Project" : "Edit Project")
                     .font(.title2.bold())
                     .accessibilityAddTraits(.isHeader)
@@ -4369,6 +4572,9 @@ private struct NativeBusinessRecords: View {
                                     ProjectDocuments(session: session, membership: membership, project: detail, canCreate: canWriteProjectDocuments && !archived,
                                                      canWriteEstimates: canWriteProjectDocuments, canDelete: canDeleteProjectDocuments)
                                 }
+                                NavigationLink("Documentation") {
+                                    ProjectDocumentation(session: session, membership: membership, projectID: id, canUpload: canWriteProjects && !archived)
+                                }
                                 NavigationLink("Work orders") {
                                     OperationalBrowser(session: session, membership: membership, module: .workOrders, projectID: id)
                                 }
@@ -4385,6 +4591,9 @@ private struct NativeBusinessRecords: View {
                                     ProjectUpdateNotes(session: session, membership: membership,
                                                        path: "projects/\(id)/punch-list/notes", title: "Punch-list",
                                                        canAdd: canWriteProjects && !archived, punchList: true, projectID: id)
+                                }
+                                NavigationLink("Financials") {
+                                    ProjectFinancials(session: session, membership: membership, projectID: id)
                                 }
                                 NavigationLink("Inspections") {
                                     ProjectInspections(session: session, membership: membership, projectID: id, canAdd: canWriteProjects && !archived)
@@ -4859,6 +5068,118 @@ private struct InventoryPackingIcon: View {
                  in: layer, face: true, rounding: [0, 0, 0, 9.25, 9.25, 9.25])
             path([(half, half, rim), (half, half, 0)], in: layer)
             if angle > 0 { flap(1) }
+        }
+    }
+}
+
+private struct ProjectDocumentation: View {
+    enum SectionKind: String, CaseIterable {
+        case documents, files
+        var title: String { rawValue.capitalized }
+        var uploadLabel: String { self == .documents ? "Upload document" : "Upload file" }
+    }
+
+    let session: Session
+    let membership: String
+    let projectID: String
+    let canUpload: Bool
+    @Environment(\.openURL) private var openURL
+    @State private var rows: [OperationRow] = []
+    @State private var loaded = false
+    @State private var busy = false
+    @State private var error: String?
+    @State private var status: String?
+    @State private var importing = false
+    @State private var selectedKind: SectionKind = .documents
+    private var path: String { "projects/\(projectID)/attachments" }
+
+    var body: some View {
+        List {
+            if let error { Text(error).foregroundStyle(.red) }
+            if let status { Text(status) }
+            if busy { ProgressView() }
+            if !loaded && !busy { Button("Retry") { Task { await load() } } }
+            ForEach(SectionKind.allCases, id: \.self) { kind in
+                Section(kind.title) {
+                    if canUpload {
+                        Button(kind.uploadLabel) { selectedKind = kind; importing = true }
+                            .disabled(!loaded || busy)
+                    }
+                    let items = rows.filter { $0.text("kind") == kind.rawValue }
+                    if loaded && items.isEmpty { Text("No \(kind.rawValue) uploaded yet.").foregroundStyle(.secondary) }
+                    ForEach(items) { item in
+                        Button { Task { await download(item) } } label: {
+                            Label(item.text("name"), systemImage: "arrow.down.circle")
+                        }
+                        .disabled(busy)
+                    }
+                }
+            }
+        }
+        .navigationTitle("Documentation")
+        .task { await load() }
+        .refreshable { await load() }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
+            let kind = selectedKind
+            Task { await upload(result, kind: kind) }
+        }
+    }
+
+    private func load() async {
+        guard !busy else { return }
+        busy = true; error = nil
+        defer { busy = false }
+        do {
+            let result = try await session.business { api, token in
+                try await api.operation(path, token: token, membership: membership)
+            }
+            rows = try APIClient.operationRows(result)
+            loaded = true
+        } catch is CancellationError {
+            return
+        } catch {
+            self.error = (error as? APIError)?.message ?? "Could not load attachments."
+        }
+    }
+
+    private func upload(_ result: Result<URL, Error>, kind: SectionKind) async {
+        guard !busy else { return }
+        busy = true; error = nil; status = nil
+        defer { busy = false }
+        do {
+            let url = try result.get()
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let maxBytes = 10 * 1024 * 1024
+            guard let bytes = try handle.read(upToCount: maxBytes + 1), !bytes.isEmpty, bytes.count <= maxBytes else {
+                error = "Choose a nonempty file no larger than 10 MB."
+                return
+            }
+            let name = url.lastPathComponent
+            let saved = try await session.business { api, token in
+                try await api.uploadProjectAttachment(path + "/" + kind.rawValue, token: token, membership: membership, name: name, bytes: bytes)
+            }
+            rows.insert(saved, at: 0)
+            status = "Uploaded \(saved.text("name"))."
+        } catch {
+            self.error = (error as? APIError)?.message ?? error.localizedDescription
+        }
+    }
+
+    private func download(_ item: OperationRow) async {
+        busy = true; error = nil
+        defer { busy = false }
+        do {
+            let result = try await session.business { api, token in
+                try await api.operation(path + "/" + item.id + "/download", token: token, membership: membership)
+            }
+            guard let value = result as? [String: Any], let link = value["url"] as? String,
+                  let url = URL(string: link), url.scheme == "https" else { throw APIError.invalidResponse }
+            openURL(url)
+        } catch {
+            self.error = (error as? APIError)?.message ?? "Could not download the attachment."
         }
     }
 }

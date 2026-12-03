@@ -51,7 +51,7 @@ final class APIClient {
 
     deinit { transport.invalidateAndCancel() }
 
-    func resource(_ path: String, token: String, membership: String? = nil, query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil, contentType: String = "application/json", idempotencyKey: String? = nil, providerKey: String? = nil) async throws -> (Data, Int) {
+    func resource(_ path: String, token: String, membership: String? = nil, query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil, contentType: String = "application/json", idempotencyKey: String? = nil, providerKey: String? = nil, timeout: TimeInterval? = nil) async throws -> (Data, Int) {
         guard !token.isEmpty else { throw APIError.expiredSession }
         var url = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty {
@@ -68,7 +68,7 @@ final class APIClient {
         if body != nil { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         if let idempotencyKey { request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key") }
         if let providerKey { request.setValue(providerKey, forHTTPHeaderField:"X-AI-Key") }
-        request.timeoutInterval = providerKey == nil ? 20 : 60
+        request.timeoutInterval = timeout ?? (providerKey == nil ? 20 : 60)
         let (data, response) = try await transport.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw APIError.invalidResponse }
         return (data, response.statusCode)
